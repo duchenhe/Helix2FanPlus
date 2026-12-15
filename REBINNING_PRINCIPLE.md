@@ -1,566 +1,285 @@
 # 🔬 Helical CT Rebin 原理详解
 
-> 从 `DICOM-CT-PD` 原始螺旋锥束投影，到可用于逐层重建的 **2D fan-beam sinogram**
+> 从 `DICOM-CT-PD` 原始螺旋锥束投影到平面探测器 **2D Fan-Beam Sinogram** 及逐层解析重建的几何与算法说明
 
-这篇文档面向已经接触过 CT 几何、但希望进一步理解 `Helix2Fan+` 重排流程的人。它不是一份“代码注释汇总”，而是从**扫描几何、公式来源、工程化实现、数值细节、常见问题**五个角度，对当前 `helical_to_fanbeam.py` 的 rebin 逻辑进行一次完整说明。
+[返回中文主页](README_ZH.md) · [English README](README.md)
 
----
-
-## 1. 为什么要做 Rebin？
-
-原始 `DICOM-CT-PD` 数据对应的是 **helical cone-beam CT**：
-
-- x-ray source 沿螺旋轨迹绕物体旋转
-- 探测器在横向是扇束采样，在轴向则具有一定高度
-- 单幅投影本质上是一个二维 area detector 上的锥束投影
-
-而很多成熟、快速、稳定的重建工具更适合处理的是 **2D fan-beam sinogram**：
-
-- 每个切片单独重建
-- 每个切片只需要一个二维 sinogram
-- 算法、实现、调参和验证都更直接
-
-因此，rebin 的目标不是“凭空改变数据”，而是把原始螺旋锥束采样，重排为一组更适合逐层重建的 fan-beam 投影。
-
-在本项目中，这个过程分成两个连续阶段：
-
-1. **Curved detector → flat detector**
-2. **Helical cone-beam trajectory → 2D fan-beam trajectory**
+本文档从 **扫描几何定义、两阶段重排公式、共轭射线抗伪影机制、下游 2D 重建衔接与高性能数值实现** 五个方面，系统说明 `Helix2Fan+` 的核心数学逻辑与工程落地细节。
 
 ---
 
-## 2. 本项目实际处理的数据是什么？
+## 1. 问题定义与整体架构
 
-当前项目读取的是 `DICOM-CT-PD` 格式的原始投影。读取后，内部数据布局约定为：
+`DICOM-CT-PD` 原始数据记录的是第三代多排螺旋 CT 的 **螺旋锥束投影（Helical Cone-Beam Projections）**：X 射线源沿螺旋线绕患者连续旋转推进，每次曝光在二维曲面（或平面）探测器阵列上采集一幅锥束投影。
+
+许多二维解析重建、经典迭代重建（`CG / SIRT / SART`）以及深度学习双域/扩散重建模型，均建立在 **逐层独立的平面探测器 2D 扇束正弦图（2D Fan-Beam Sinogram）** 之上。为此，`Helix2Fan+` 通过两个连续的几何重采样阶段完成三维螺旋锥束到二维扇束堆栈的降维映射，并衔接高吞吐 GPU 2D 重建：
+
+1. **探测器重参数化（Curved / Spherical Detector → Virtual Flat Detector）**：保持源点轨迹不变，将弧形多排探测器重采样至经过校准的居中虚拟平面探测器；
+2. **螺旋轨迹重排（Helical Cone-Beam Trajectory → 2D Fan-Beam Stack）**：结合单层锥束重排（SSRB）行映射、多排 $180^\circ$ 对向共轭射线插值、$\cos^2$ 平滑羽化与轴向 SSP `z`-filtering，为每个目标轴向切片 $z$ 构建完整 $2\pi$ 扇束正弦图；
+3. **2D 解析/迭代重建衔接**：通过双射扇束-平行束重采样 FBP 与短程余弦边缘外推滤波，在消除外周径向 HU 跌落与视野截断亮环的同时输出物理定标体数据。
+
+---
+
+## 2. 数据布局与核心几何量
+
+读取 `DICOM-CT-PD` 序列后，原始投影在内存中组织为连续 `float32` 三维数组：
 
 ```text
 raw_projections.shape = [n_proj, nv, nu]
 ```
 
-其中：
+- `n_proj`：螺旋扫描总曝光视角数；
+- `nv`：探测器轴向排数（detector-$v$ 维，平行于机架旋转轴 $z$，如 64 排）；
+- `nu`：探测器横向通道数（detector-$u$ 维，位于旋转横断面内，如 Siemens `736`、GE `888`）。
 
-- `n_proj`：总投影视角数
-- `nv`：探测器轴向方向采样数，对应 detector `v`
-- `nu`：探测器横向方向采样数，对应 detector `u`
+从 DICOM 私有几何 Tag 中恢复的核心物理参数（计算全程以 `float64` 维护几何精度）包括：
 
-这和图像重建中的常见 `H × W` 语义不同。这里：
+| 符号 / 代码变量 | 物理含义 | 单位 |
+| :--- | :--- | :---: |
+| $R = \text{dso}$ | 焦点到机架旋转轴（等中心）距离（`FocalSpot` 半径） | $\text{mm}$ |
+| $D = \text{dsd}$ | 焦点到探测器表面距离（$\text{ddo} = D - R$） | $\text{mm}$ |
+| $d_u,\, d_v$ | 探测器表面横向通道间距与轴向排间距 | $\text{mm}$ |
+| $\phi_m$（`angles`） | 第 $m$ 帧投影的焦点方位角（含面内飞焦点偏移 $\Delta\phi_{\text{FFS}}$） | $\text{rad}$ |
+| $z_{\text{table}}(m)$（`z_positions`） | 第 $m$ 帧投影的轴向床位坐标 | $\text{mm}$ |
+| $\Delta z_{\text{FFS}}(m)$（`dz_ffs`） | 轴向飞焦点（$z$-FFS）瞬时轴向偏移（无 $z$-FFS 设备恒为 $0$） | $\text{mm}$ |
+| $(c_u, c_v)$（`det_central_element`） | 焦点主射线投射在探测器上的亚像素中心元标称索引 `(7031,1033)` | index |
+| $P$（`pitch`） | 机架每旋转一圈（$2\pi$）焦点的带符号轴向推进距离 | $\text{mm/turn}$ |
+| $N_{\text{rot}}$（`rotview`） | 单圈 $2\pi$ 等价方位角采样帧数 | views |
 
-- `u` 对应旋转平面内的扇束展开方向
-- `v` 对应平行于机架旋转轴的方向
-
-同时，header 中会恢复出一组关键几何量：
-
-- `R = dso`：source 到旋转轴距离
-- `D = dsd`：source 到 detector 距离
-- `ddo = dsd - dso`
-- `du, dv`：探测器像素间距
-- `angles`：每幅投影对应的 source 方位角
-- `z_positions`：每幅投影对应的 source 轴向位置
-- `det_central_element`：探测器中心元索引
-- `pitch`：每转一圈 source 的轴向位移
-
-这组量构成了后续 rebin 的全部几何基础。
-
----
-
-## 3. 几何图像化理解
-
-可以把整个问题想象成下面这件事：
-
-- 真实扫描时，source 沿一条螺旋线运动
-- 每个 source 位置对应一张二维 cone-beam 投影
-- 我们希望针对某个固定轴向切片 `z = const`
-  - 构造出一整圈围绕该切片的 2D fan-beam sinogram
-
-也就是说，输出不是“重新生成一份 3D cone-beam 数据”，而是：
+经过两阶段重排后，输出的 2D 扇束正弦图堆栈维度为：
 
 ```text
 proj_fan_geometry.shape = [rotview, nu, nz_rebinned]
 ```
 
-其中：
-
-- 第一维 `rotview`：一圈等价 fan-angle 的采样数
-- 第二维 `nu`：fan-beam detector 横向采样
-- 第三维 `nz_rebinned`：重排后的轴向 slice 数
-
-如果把它换个视角理解：
-
-- 固定 `z`，得到一张 2D fan-beam sinogram
-- 固定 `fan angle`，则得到该角度下沿 `z` 堆叠的一张“multislice projection”
+固定第三维索引 $k$，即得到第 $k$ 层横断面切片的一幅完整 $2\pi$ 平面扇束正弦图 $p_{z_k}(\phi, u)$。
 
 ---
 
-## 4. 第一步：为什么要先做 Curved Detector → Flat Detector？
+## 3. 阶段一：曲面探测器 → 居中虚拟平面探测器
 
-### 4.1 物理动机
+### 3.1 虚拟平面探测器像素中心坐标
 
-虽然原始数据头信息可以标记 detector 为 cylindrical，但后续很多 fan-beam 重建实现默认处理的是 **线性 flat detector**。  
-因此本项目首先把曲面探测器上的采样，映射到一个虚拟的平面探测器上。
+虚拟平面探测器与真实探测器相切于主射线中心，横向与轴向均采用**像素中心**参数化：
 
-这一步的本质是：
+$$
+u_i = \left(i - \frac{n_u}{2} + 0.5\right) d_u \quad (i = 0, \dots, n_u - 1), \qquad
+v_j = \left(j - \frac{n_v}{2} + 0.5\right) d_v \quad (j = 0, \dots, n_v - 1)
+$$
 
-- **source 位置不变**
-- **射线路径尽量保持一致**
-- 只改变 detector 的参数化方式
+### 3.2 射线-探测器求交（柱面与球面几何）
 
-所以它不是重建，而是一次几何重采样。
+对虚拟平面探测器上的采样点 $(u, v)$，从焦点发出的同一条空间射线与真实探测器的交点由 `(7029,100B) DetectorShape` 决定：
 
-### 4.2 当前实现的坐标定义
+- **标准第三代临床 MDCT 柱面探测器（`CYLINDRICAL`）**：横断面内呈半径为 $D$ 的圆弧（$X^2 + Y^2 = D^2$），轴向平直。横向扇角与柱面轴向高度分别为：
 
-对平面探测器，横纵坐标使用像素中心定义：
-
-\[
-u_i = \left(i - \frac{n_u}{2} + 0.5\right)\, d_u
-\]
-
-\[
-v_j = \left(j - \frac{n_v}{2} + 0.5\right)\, d_v
-\]
-
-这意味着代码里的探测器坐标不是像素边界，而是**像素中心**。
-
-### 4.3 从 flat detector 点反推到 curved detector
-
-对虚拟 flat detector 上一点 \((u, v)\)，当前实现根据 `DetectorShape`（默认第三代 MDCT 标准柱面 `CYLINDRICAL`）构造从 source 指向该点的射线，并求其与柱面探测器 \(X^2 + Y^2 = D^2\) 的精确交点：
-
-\[
-\rho_{xy} = \sqrt{u^2 + D^2}
-\]
-
-\[
-\phi_{\text{curved}} = \arctan2(u, D)
-\]
-
-\[
+$$
+\rho_{xy} = \sqrt{u^2 + D^2}, \qquad
+\phi_{\text{curved}} = \operatorname{atan2}(u, D), \qquad
 v_{\text{curved}} = \frac{v}{\rho_{xy}} D
-\]
+$$
 
-（若 `DetectorShape = SPHERICAL`，则退化为三维球半径 \(\rho = \sqrt{u^2 + D^2 + v^2}\)。）
+- **球面探测器（`SPHERICAL`）**：按三维球半径 $\rho = \sqrt{u^2 + D^2 + v^2}$ 投影，对应 $\phi_{\text{curved}} = \arcsin(u / \rho)$，$v_{\text{curved}} = (v / \rho) D$。
 
-随后结合厂商横向通道翻转状态，将 `(7031,1033)` `DetectorCentralElement` 精确转换为 0-based 中心索引 \((c_{u,0}, c_{v,0})\)（翻转横向通道的 Siemens 为 \(n_u - c_u\)，未翻转的 GE 为 \((n_u - 1) - c_u\)，轴向均为 \(c_v - 1\)）：
+曲面相邻通道间的角步长为 $\Delta\phi_{\text{curved}} = 2 \arctan\!\left(\frac{d_u}{2 D}\right)$。
 
-\[
-\text{col} = \frac{\phi_{\text{curved}}}{\Delta \phi} + c_{u,0}, \qquad \text{row} = \frac{v_{\text{curved}}}{d_v} + c_{v,0}
-\]
+### 3.3 跨厂商亚像素探测器中心（`DetectorCentralElement`）0-based 映射
 
-最后，使用双线性插值从原始曲面投影取样，得到 flat detector 上对应像素值。
+不同厂商在 `DICOM-CT-PD` 中具有不同的像素存储方向与 1-based 中心元编码约定。经 `LDCT-and-Projection-data` 中 Siemens 与 GE 临床数据旋转中心亚像素标定验证，0-based 中心坐标 $(c_{u,0}, c_{v,0})$ 的精确映射关系为：
 
-### 4.4 这一步的工程含义
+$$
+c_{u,0} =
+\begin{cases}
+n_u - c_u, & \text{读取阶段已翻转横向 } u\text{ 通道（如 Siemens）} \\
+(n_u - 1) - c_u, & \text{读取阶段未翻转横向 } u\text{ 通道（如 GE）}
+\end{cases},
+\qquad
+c_{v,0} = c_v - 1
+$$
 
-这一阶段的结果仍然是螺旋轨迹投影：
+由此得到原始曲面图像上的浮点取样坐标：
 
-```text
-proj_flat_detector.shape = [n_proj, nv, nu]
-```
+$$
+\text{col}(u) = \frac{\phi_{\text{curved}}}{\Delta\phi_{\text{curved}}} + c_{u,0}, \qquad
+\text{row}(u, v) = \frac{v_{\text{curved}}}{d_v} + c_{v,0}
+$$
 
-只是 detector 的几何从 curved 变成了 flat，**source 的角度和 z 位置都没有改变**。
+随后将 $(\text{row}, \text{col})$ 钳位至 $[0, n_v - 1] \times [0, n_u - 1]$ 并执行预计算四邻点双线性插值（四邻点权重之和恒等于 $1$，避免最外侧边缘通道因零填充产生暗带伪影）。这一步可在原地覆写输入缓冲区（`inplace=True`），输出维度仍为 `[n_proj, nv, nu]`。
 
 ---
 
-## 5. 第二步：Helical Cone-beam → 2D Fan-beam
+## 4. 阶段二（基础）：锥束单层重排（SSRB）几何公式
 
-这一步才是整个 rebin 的核心。
+### 4.1 飞焦点有效轴向坐标与有符号重排切片网格
 
-### 5.1 目标
+首先将床位坐标与轴向飞焦点偏移合并为每帧焦点的真实物理 $z$ 位置：
 
-对每个输出切片 \(z\)，构造一组 fan-beam 投影：
+$$
+z_{\text{eff}}(m) = z_{\text{table}}(m) + \Delta z_{\text{FFS}}(m)
+$$
 
-\[
-p_z(\phi, u)
-\]
+在临床数据（如 `LDCT-and-Projection-data` 的部分 GE 扫描）中，扫描可能沿 **负 $z$ 方向** 推进（例如从 $-131\text{ mm}$ 扫向 $-191\text{ mm}$）。决定空间几何不错位的关键不是坐标本身的正负，而是**重排轴向步长必须保留推进方向符号**：
 
-其中：
+$$
+\Delta z_{\text{rebin}} = \operatorname{sign}\!\big(z_{\text{table}}(N-1) - z_{\text{table}}(0)\big) \cdot d_{v,\text{rebin}}
+$$
 
-- \(z\) 表示目标轴向位置
-- \(\phi\) 表示虚拟 fan-source 的方位角
-- \(u\) 表示 fan-beam detector 的横向位置
+同时，由于螺旋扫描首尾各约半个螺距（$0.5\,|P|$）范围内缺乏完整的 $2\pi$ 互补角度覆盖，代码默认将重排起始与终止位置向内裁剪 $0.5\,|P|$（可通过 `--no_crop_valid_z` 关闭），生成均匀切片网格 $z_k = z_{\text{start}} + k\,\Delta z_{\text{rebin}}$。
 
-本项目采用的是 **single-slice rebinning** 的思路，核心参考文献在本文末尾以 `BibTeX` 形式给出，引用 key 为：
+### 4.2 单层锥束行映射与余弦几何权重（`noo1999single`）
+
+依据 Noo 等人提出的单层重排（Single-Slice Rebinning, SSRB）近似，当焦点位于轴向高度 $z_s$、目标重建平面位于 $z$ 时，记轴向偏差 $\Delta z = z_s - z$。穿过旋转轴处目标层面 $z$ 并投射到平面探测器横向坐标 $u$ 的倾斜射线，在平面探测器上的轴向交点高度 $v_{\text{precise}}$ 为：
+
+$$
+v_{\text{precise}}(\Delta z, u) = \Delta z \cdot \frac{u^2 + D^2}{R D}
+$$
+
+对探测器第 $u$ 列在 $v_{\text{precise}}$ 处做轴向线性插值，并乘以倾斜射线长度与平面扇束射线长度之比（锥角余弦因子），即得到该候选源对目标切片的扇束投影估计：
+
+$$
+p_z(\phi, u) \approx \frac{\sqrt{u^2 + D^2}}{\sqrt{u^2 + D^2 + v_{\text{precise}}^2}} \, g_{\text{flat}}\!\big(m,\, v_{\text{precise}},\, u\big)
+$$
+
+代码实现中预先缓存了与视角无关的三个一维向量：`scale_base` $= u^2 + D^2$、`scale_num` $= \sqrt{u^2 + D^2}$ 与 `geom_factor` $= (u^2 + D^2)/(R D)$。
+
+---
+
+## 5. 阶段二（核心增强）：共轭射线 `180-MCI` 羽化与轴向 `z`-filtering
+
+### 5.1 传统全扫描硬窗口（`ssrb360`）的伪影成因
+
+若仅收集同方位角每隔一圈（步长 $N_{\text{rot}}$）的同向射线 $m_k = k N_{\text{rot}} + s$，并在硬截断窗口 $|\Delta z| \le |P|/2$ 内直接选取最近的一圈（即 `--rebin_mode ssrb360`），在大螺距（如 GE `0.985:1` 或 `1.375:1`）且无飞焦点的扫描上会产生两类系统误差：
+
+1. **换圈方位角跳变接缝与行边界钳位**：当 $\Delta z$ 跨过 $\pm |P|/2$ 换圈分界点时，取样射线从上一圈的顶部探测器排骤然跳变至下一圈的底部探测器排（外侧通道处 $|v_{\text{precise}}|$ 甚至超出探测器物理半高而被边界钳位），在 2D 正弦图中留下明显的垂直断层线；
+2. **多空洞高梯度切片风车状伪影（Windmill Artifacts）**：当肠腔气袋、肺大泡或骨骼边缘在轴向上发生剧烈密度变化时，上述周期性跨圈跳变与 64 排离散行采样混叠经滤波反投影后会转化为围绕空洞旋转的明暗风车条纹。
+
+### 5.2 $180^\circ$ 对向共轭射线联合采样（`taguchi1998algorithm`）
+
+在平面扇束几何中，横向位置 $u$ 对应的扇角为 $\gamma(u) = \operatorname{atan2}(u, D)$。方位角为 $\phi$、通道坐标为 $+u$ 的射线，与对向方位角 $\phi_{\text{conj}}(u)$、反向通道 $-u$（离散索引 $n_u - 1 - i$）的**共轭射线（Complementary / Conjugate Ray）** 在横断面投影上严格共线：
+
+$$
+\phi_{\text{conj}}(u) = \phi + \pi \mp 2\gamma(u), \qquad u_{\text{conj}} = -u
+$$
+
+（读取阶段未翻转横向通道时取 $-2\gamma(u)$，已翻转时取 $+2\gamma(u)$。）映射到连续投影帧索引，第 $k$ 圈直接候选源与共轭候选源分别为：
+
+$$
+m_{\text{dir}}(k, s) = k N_{\text{rot}} + s, \qquad
+m_{\text{conj}}(k, s, u) = k N_{\text{rot}} + s + \frac{\pi \mp 2\gamma(u)}{\Delta\phi_{\text{view}}}
+$$
+
+其中共轭源在相邻两帧 $(\lfloor m_{\text{conj}} \rfloor, \lfloor m_{\text{conj}} \rfloor + 1)$ 之间做线性角度插值。将直接圈与共轭圈合并后，**有效轴向源点采样间距由 $|P|$ 缩短为 $|P|/2$**，最大所需探测器排偏移 $|v_{\text{precise}}|$ 随之减半，从源头上避免了常规临床螺距下的探测器行越界钳位。
+
+### 5.3 一阶光滑 $\cos^2$ 冗余羽化融合
+
+在默认模式 `--rebin_mode mci180` 下，对每个输出坐标 $(z, u)$，算法在合并后的有序候选源集合中同时检索紧邻的上侧源点 $z^+ \ge z$（距离 $d^+ = z^+ - z$）与下侧源点 $z^- < z$（距离 $d^- = z - z^-$），并以一阶导数连续（$C^1$）的 $\cos^2$ 权重平滑过渡：
+
+$$
+t = \frac{d^+}{d^+ + d^-}, \qquad
+w^+(t) = \cos^2\!\left(\frac{\pi}{2} t\right), \qquad
+p_z(\phi, u) = w^+(t)\, p_z^+(\phi, u) + \big(1 - w^+(t)\big)\, p_z^-(\phi, u)
+$$
+
+当 $t \to 0$ 时 $w^+(0) = 1$ 且 $\frac{\mathrm{d}w^+}{\mathrm{d}t}(0) = 0$；当 $t \to 1$ 时 $w^+(1) = 0$ 且 $\frac{\mathrm{d}w^+}{\mathrm{d}t}(1) = 0$。这消除了源点切换处的零阶与一阶导数跳变，使跨圈接缝在正弦图域和重建图像域均平滑闭合。
+
+### 5.4 自适应轴向三角 SSP `z`-filtering（`schaller2000spiral`）
+
+针对轴向高对比度结构引发的排间离散采样混叠，`Helix2Fan+` 支持宽度为 $\Delta_{\text{FWHM}}$（`--z_filter_fwhm`）的三点亚网格三角层厚灵敏度（Slice Sensitivity Profile, SSP）轴向滤波：
+
+$$
+\tilde{p}_z(\phi, u) = \frac{1}{4}\, p_{z - \Delta_{\text{FWHM}}/2}(\phi, u) + \frac{1}{2}\, p_z(\phi, u) + \frac{1}{4}\, p_{z + \Delta_{\text{FWHM}}/2}(\phi, u)
+$$
+
+默认 `--z_filter_fwhm auto` 策略依据硬件采样物理特性自动适配：
+- **无轴向飞焦点的扫描（如 GE Discovery CT750 HD，$\Delta z_{\text{FFS}} = 0$）**：默认取 $\Delta_{\text{FWHM}} = 1.15\text{ mm}$（对齐临床 `1.25 mm` 薄层标称 SSP），有效压制气腔边缘剩余的排间混叠细风车纹；
+- **带轴向飞焦点的扫描（如 Siemens Definition AS+，$\Delta z_{\text{FFS}} \ne 0$）**：奇偶帧焦点轴向交替偏转已使物理轴向采样密度翻倍，默认取 $\Delta_{\text{FWHM}} = 0.0\text{ mm}$，在保持低伪影的同时保留飞焦点带来的高纵轴空间分辨率。
+
+---
+
+## 6. 与下游 2D 重建的几何衔接
+
+重排输出的平面扇束正弦图 $p_z(\phi, u)$ 可输入任意二维扇束重建器。在本项目自带的 `recon_from_rebined_fanbeam_sino.py`（基于 `carterbox/torch-radon`）中，额外处理了三项影响定量 HU 精度的关键问题：
+
+1. **双射扇束 → 平行束 2D 解析 FBP（`--fbp_mode exact`）**：  
+   像素驱动算子 `FanBeam.backward` 实现的是正演算子的一阶几何伴随 $A^T$，缺少精确等距扇束 FBP 反投影中的二次距离加权因子，直接用于 FBP 会在远离等中心的外周胸腹壁产生约 $-50 \sim -80\text{ HU}$ 的径向跌落。因此默认路径在 GPU 上按精确几何关系：
+   $$t = R \sin\gamma, \qquad \theta = \phi + \gamma, \qquad u = D \tan\!\big(\arcsin(t / R)\big)$$
+   将平面扇束正弦图双射双线性重采样至平行束网格 $(\theta, t)$，再调用 `ParallelBeam` 完成解析滤波反投影，在单层毫秒级开销下保证全视野中心与外周 HU 定标平坦。
+2. **短程余弦边缘抗截断外推（`--antitruncation_channels`，`ohnesorge2000efficient`）**：  
+   当大体型患者双肩或检查床超出探测器横向扫描视野（SFOV）时，正弦图边界非零截断经斜坡高通滤波后会产生高达 $+1500\text{ HU}$ 以上的刺眼边缘亮环。滤波前在左右探测器边界外采用 $N_{\text{ext}} = 28$ 通道（约 $20\text{ mm}$）的 $\cos^2$ 对称平滑衰减外推再补零做 FFT，可在消除截断亮环的同时避免过长虚拟组织外推向视野内部引入负向 HU 偏移。
+3. **尺度无关残差线搜索 `CG` 与物理毫米直传**：  
+   所有算子均直接在 `Volume2D(voxel_size=(sx, sy))` 原生毫米物理单位下构建；针对射线驱动正演与像素驱动反投影在 $\text{voxel\_size} \ne 1$ 时的伴随比例系数差异，`CG` 采用尺度无关的残差空间精确最优步长 $\alpha_k = \langle r_k, A d_k \rangle / \|A d_k\|_2^2$，确保在任意体素尺寸与非负投影约束下稳定收敛。
+
+---
+
+## 7. 关键高性能工程实现细节
+
+为在单次扫描逾 $1.4 \times 10^4$ 个小 DICOM 文件、投影堆栈超 $3\text{ GB}$ 的规模下实现百倍级提速与低内存占用，代码采用以下实现策略：
+
+- **最小集 DICOM 流式加载与稳健几何估计**：`read_data.py` 使用 `stop_before_pixels` / 指定私有 Tag 子集解析头信息，通过线性最小二乘稳健拟合床位螺距 $P$，并自适应角度旋转方向计算 `rotview`；
+- **L2 缓存共轭帧惰性复用与局部圈筛选**：在 `_rebin_mci180_fused_single_angle` 中，每个共轭圈仅提取并角度插值一次 `[nv, nu]` 二维探测帧（约 `225 KB`），在三点亚网格采样 $(z - \Delta/2,\, z,\, z + \Delta/2)$ 与相邻切片块之间直接命中 L2 缓存，并通过局部轴向窗口筛选与紧凑矩形活跃带 `[b0:b1]` 全程释放 Python GIL；
+- **共享内存多线程与 `memmap` / 显存内转置**：重排并发采用 `joblib` `threading` 共享内存后端避免跨进程序列化大数组；两脚本交接采用连续未压缩 3D TIFF + `tifffile.memmap` 秒级映射读取，并在 GPU 显存内一次性完成 `[angle, det, slice] → [slice, angle, det]` 高带宽转置。
+
+---
+
+## 8. 方法适用边界与代码模块对照
+
+### 8.1 方法适用边界
+- **近似本质**：无论是 `ssrb360` 还是 `mci180`，本质上均属于将三维螺旋锥束投影近似重排至二维横断面扇束平面的单层/准单层重排方法，而非三维精确解析反演（如 Katsevich 算法）。在常规医学诊断螺距（$\lesssim 1.4:1$）与 64 排量级探测器下具有极佳的伪影控制与信噪比表现，但在超大锥角工业 CT 上轴向锥束近似误差会相应增大。
+- **几何头信息依赖**：重排精度直接依赖 `DICOM-CT-PD` 私有几何 Tag（特别是 `DetectorCentralElement`、飞焦点偏移与床位坐标）的准确性。
+
+### 8.2 核心代码文件对照
+- [utils/read_data.py](./utils/read_data.py)：最小 Tag 流式读取、飞焦点解析、旋转方向与有效轴向范围裁剪；
+- [utils/rebinning_functions.py](./utils/rebinning_functions.py)：曲面/球面转平面探测器、跨厂商 0-based 中心映射、`mci180` 融合重排与 `ssrb360` 核心实现；
+- [helical_to_fanbeam.py](./helical_to_fanbeam.py)：重排命令行入口、原地内存调度与共享内存多线程并发；
+- [utils/iterative_reconstruction.py](./utils/iterative_reconstruction.py)：GPU 双射扇转平 2D 解析 FBP、短程余弦抗截断滤波及 `CG / SIRT / SART / ART` 迭代算子；
+- [recon_from_rebined_fanbeam_sino.py](./recon_from_rebined_fanbeam_sino.py)：`memmap` 读取、显存内转置批处理重建、防溢出 HU 定标与 NIfTI 空间几何写出。
+
+---
+
+## 9. 参考文献
 
 ```bibtex
-@article{Frédéric Noo_1999}
-```
-
-### 5.2 直观理解
-
-对于某个固定输出 fan angle \(\phi\)：
-
-- 在原始螺旋轨迹中，会有一串 source 位置具有相同的方位角模 \(2\pi\)
-- 这些 source 分布在不同的轴向高度
-- 对某个目标 slice \(z\)，需要从这些 source 中找到“轴向上最合适”的那一个
-- 再从该 source 对应的 cone-beam 投影上，取出代表该 slice 的 detector 行位置
-
-于是，一个 3D 问题被近似为：
-
-- 固定一个方位角
-- 在轴向上做选择与插值
-- 得到该 slice 的一条 2D fan-beam 投影
-
----
-
-## 6. `Frédéric Noo_1999` 的核心公式
-
-论文给出的 single-slice rebin 近似可写为：
-
-\[
-p_z(\phi, u) \approx \frac{\sqrt{u^2 + D^2}}{\sqrt{u^2 + v^2 + D^2}} \, g_{\lambda}(u, v)
-\]
-
-其中：
-
-- \(g_{\lambda}(u, v)\) 是原始 cone-beam 投影
-- \(p_z(\phi, u)\) 是目标 fan-beam 投影
-- \(D\) 是 source 到 detector 距离
-
-而 detector 上应取样的位置 \(v\) 为：
-
-\[
-v = \Delta z \cdot \frac{u^2 + D^2}{R D}
-\]
-
-其中：
-
-- \(R\) 是 source 到旋转轴距离
-- \(\Delta z\) 是当前 cone-beam source 与目标 slice 之间的轴向距离
-
-这两个式子正对应到本项目中的两行关键实现：
-
-```python
-v_precise = delta_z * ((u**2 + D**2) / (R * D))
-scale = sqrt(u**2 + D**2) / sqrt(u**2 + D**2 + v_precise**2)
-```
-
-这就是为什么当前代码里会看到：
-
-- `geom_factor = (u^2 + D^2) / (R * D)`
-- `v_precise = delta_z * geom_factor`
-- `scale_num / scale_den`
-
----
-
-## 7. 当前代码如何把公式落地？
-
-### 7.1 固定 fan angle，收集同方位 source
-
-在实现中，对某个输出角度 `s_angle`，会取：
-
-```python
-proj_indices = np.arange(s_angle, proj_helic.shape[0], args.rotview)
-```
-
-这意味着：
-
-- `rotview` 定义了一圈内等价方位角的数量
-- 每隔 `rotview` 张投影，source 会回到同一 azimuth
-- 因而这一串投影正好构成“同一 fan angle，不同轴向位置”的样本集合
-
-### 7.2 只在 source 的有效轴向范围内写入
-
-当前实现采用 full-scan SSRB 的简单版本，每个 source 对应一个轴向覆盖范围：
-
-\[
-[z_s - \tfrac{P}{2},\, z_s + \tfrac{P}{2}]
-\]
-
-其中：
-
-- \(z_s\) 是该 source 的轴向位置
-- \(P\) 是 pitch
-
-在代码中：
-
-```python
-lower_lim = z_source - 0.5 * abs(pitch)
-upper_lim = z_source + 0.5 * abs(pitch)
-```
-
-然后把这个物理 z 区间映射到 rebinned z 网格的离散索引范围。
-
-### 7.3 负向扫描为什么容易出错？
-
-这个项目里一个曾经非常关键的问题是：
-
-- `StartPosition` 和 `EndPosition` 可能都为负数
-- 但真正重要的不是“是否为负”，而是**扫描方向是否为负**
-
-例如：
-
-- `StartPosition = -10`
-- `EndPosition = -200`
-
-这表示扫描沿负 z 方向推进。  
-如果在 z 映射时简单使用 `abs(...)`，会把方向信息抹掉，导致：
-
-- source 的有效 coverage 仍在
-- 但 slice 被映射到错误的 source 区间
-- 结果表现为几何错位、轻微重影或模糊
-
-因此当前实现专门保留了有符号 z 步长：
-
-\[
-\Delta z_{\text{rebinned}} = \operatorname{sign}(z_{N-1} - z_0)\, d_{v,\text{rebinned}}
-\]
-
----
-
-## 8. Detector v 方向插值是怎么做的？
-
-公式给出的 \(v\) 通常不是整数 detector 行索引，因此必须插值。  
-本项目采用的是**逐列线性插值**，也就是：
-
-- 对每个 \(u\)
-- 根据 \(v_{\text{precise}}\) 找到相邻两行
-- 做线性加权
-
-这一步在数值上等价于逐列 `np.interp`，但代码采用了向量化实现：
-
-- 先把物理坐标映射到 row index
-- 再统一计算 `row0 / row1 / alpha`
-- 最后批量完成线性插值
-
-这样做的优势是：
-
-- 保持和论文近似一致
-- 避免 Python 层 detector-column 循环
-- 并且更容易保证不同厂商数据在插值边界上的行为一致
-
----
-
-## 9. 当前实现与原始论文的关系
-
-这里有一个很重要但常被忽略的事实：
-
-### 当前项目并不是论文的“逐字复现”
-
-它更准确的定位是：
-
-> 以 `@article{Frédéric Noo_1999}` 的 single-slice rebin 思想为核心，结合当前 `DICOM-CT-PD` 数据格式、现有 fan-beam 重建器接口和工程性能需求，做出的一个实用化版本。
-
-主要差异包括：
-
-### 9.1 共轭射线锥束 `180-MCI` 平滑羽化与轴向 SSP `z`-filtering
-
-`@article{Frédéric Noo_1999}` 原始推导基于短扫描（\(\pi + 2\gamma_m\)）+ Parker 加权；若直接采用无加权的全扫描 \(2\pi\) 硬窗口（\([-|P|/2, +|P|/2]\)），在较大螺距（如 GE `0.984:1` 或 `1.375:1`）下容易出现探测器行越界钳位与换圈方位角跳变接缝，进而在多空洞切片中诱发风车状伪影。  
-因此本项目默认提供 **共轭射线锥束 `180-MCI`（`--rebin_mode mci180`）**：在保持标准 \(2\pi\) 输出正弦图网格不变的前提下，联合同向射线 \((\phi, u)\) 与对向共轭射线 \((\phi + \pi \mp 2\gamma(u), -u)\)，将有效轴向采样间隔减半，并以一阶连续的 \(\cos^2\) 权重融合上下邻近候选射线，同时对无轴向飞焦点（$z$-FFS）的扫描支持三角核轴向抗混叠滤波（`--z_filter_fwhm`），从而有效抑制换圈跳变与风车状伪影。
-
-### 9.2 当前实现先做了 curved → flat
-
-论文正文中为了简化 exposition，假设 area detector 是 flat。  
-而实际数据可能是 cylindrical，因此本项目在 SSRB 之前增加了一层 detector 参数化转换。
-
-### 9.3 当前实现强调工程可运行性
-
-为了在大量小 DICOM 文件和较大投影堆栈上稳定运行，代码中额外做了：
-
-- geometry cache 预计算
-- detector 插值向量化
-- 角度维静态分块并行
-- metadata 回写，供后续重建复用
-
-这些都不是论文主旨的一部分，但对工程交付是必要的。
-
----
-
-## 10. 从代码角度看，整个数据流是什么？
-
-可以把当前 `helical_to_fanbeam.py` 的 rebin 主流程压缩为下面这四步：
-
-### Step 1. 读取原始投影与几何
-
-输入：
-
-- `DICOM-CT-PD` projection folder
-
-输出：
-
-- `raw_projections [n_proj, nv, nu]`
-- `angles, z_positions, dso, dsd, du, dv, det_central_element, pitch, ...`
-
-### Step 2. 曲面探测器重排到平面探测器
-
-输入：
-
-- `raw_projections`
-
-输出：
-
-- `proj_flat_detector [n_proj, nv, nu]`
-
-### Step 3. 螺旋轨迹重排到 2D fan-beam stack
-
-输入：
-
-- `proj_flat_detector`
-- `angles`
-- `z_positions`
-
-输出：
-
-- `proj_fan_geometry [rotview, nu, nz_rebinned]`
-
-### Step 4. 保存结果与 metadata
-
-输出文件通常包括：
-
-- `*_flat_fan_projections.tif`
-- `*_flat_fan_projections.nii.gz`
-- `*_metadata.json`
-
-其中 metadata 非常重要，因为后续重建脚本需要从中恢复：
-
-- `angles`
-- `rotview`
-- `dso / ddo / du`
-- `dv_rebinned`
-- `manufacturer`
-- `hu_factor`
-
----
-
-## 11. 为什么这种近似在实践中通常“比想象中更好”？
-
-从理论上说，helical cone-beam 是三维采样问题，而逐层 fan-beam 重建本质上是二维模型。  
-因此 SSRB 一定是近似，而不是精确反演。
-
-但它在很多数据上的效果仍然很好，原因通常有三点：
-
-### 11.1 每个 fan-beam ray 都选取了“同一垂直平面内”的 cone-beam ray
-
-这让误差主要来自轴向近似，而不是横向几何错配。
-
-### 11.2 对医学 CT 的常见 pitch 和体部尺度，轴向误差往往可接受
-
-尤其当探测器轴向采样较细、重建 slice 不追求过高 z 分辨率时，这种近似的视觉质量通常较好。
-
-### 11.3 2D fan-beam 重建器成熟且稳定
-
-即使 rebin 本身是近似，只要 sinogram 的几何一致性较好，最终重建往往仍然能得到清晰、稳定、低噪的结果。
-
----
-
-## 12. 当前实现里最值得注意的工程细节
-
-### 12.1 几何方向比数值正负更重要
-
-一个常见误区是只盯着 `StartPosition` 和 `EndPosition` 的符号。  
-真正关键的是：
-
-\[
-\text{scan direction} = \operatorname{sign}(z_{\text{end}} - z_{\text{start}})
-\]
-
-只要这个方向处理错，即使所有绝对值都“看起来合理”，重建也会出现错位模糊。
-
-### 12.2 厂商差异通常先体现在 detector 索引约定上
-
-不同厂商虽然都可能标记为 cylindrical detector，但在这些细节上并不一定完全一致：
-
-- detector row 是否需要翻转
-- `det_central_element` 的索引参考
-- angle 增长方向
-- header 中物理量的符号约定
-
-因此，rebin 成功与否常常首先取决于**索引体系是否解释正确**，而不是公式本身是否复杂。
-
-### 12.3 性能瓶颈并不只在公式计算
-
-在实际工程里，时间往往消耗在：
-
-- 大量小 DICOM 文件读取
-- Python 层逐像素循环
-- 大数组跨进程序列化
-
-因此本项目在实现上做了三类优化：
-
-- 只读取必要 DICOM tags
-- 用 cache 和向量化替代重复计算
-- 并行时使用共享内存线程，避免大数组拷贝
-
----
-
-## 13. 这一套 Rebin 的边界在哪里？
-
-需要明确的是，当前方法虽然实用，但并不是“对所有 helical cone-beam 数据都严格最优”。
-
-它的边界包括：
-
-### 13.1 它是近似 SSRB，不是精确 3D 反演
-
-当 cone angle 很大、pitch 很大、或轴向细节要求很高时，误差会更明显。
-
-### 13.2 它依赖 header 中几何量足够可信
-
-如果原始 DICOM 私有 tag 与实际 scanner 坐标约定存在偏差，rebin 会受到直接影响。
-
-### 13.3 它面向的是“重排后再用 2D fan-beam 重建”
-
-因此它天然偏向：
-
-- 快速实验
-- 工程验证
-- geometry debugging
-- fan-beam reconstruction pipeline
-
-而不是把所有数据都强行压到某个统一的“临床标准重建”结果上。
-
----
-
-## 14. 一句话概括当前项目的 Rebin 思路
-
-如果要把整套实现压缩成一句话，可以这样说：
-
-> 本项目先把原始 helical cone-beam 投影从曲面探测器重参数化到虚拟平面探测器，再沿每个方位角收集同 azimuth 的 source，并依据 single-slice rebinning 公式，把每个目标 slice 映射到真实 cone-beam 投影上的 detector `v` 位置，从而构造出可供逐层 2D fan-beam 重建的 sinogram stack。
-
----
-
-## 15. 对应代码位置
-
-如果你想把本文的几何说明和代码逐段对照，建议重点看这几个文件：
-
-- [helical_to_fanbeam.py](./helical_to_fanbeam.py)
-- [utils/read_data.py](./utils/read_data.py)
-- [utils/rebinning_functions.py](./utils/rebinning_functions.py)
-
-其中：
-
-- `read_data.py` 负责恢复原始几何
-- `rebinning_functions.py` 负责两阶段重排的核心公式
-- `helical_to_fanbeam.py` 负责整体流程调度与并行执行
-
----
-
-## 16. 参考资料
-
-1. 核心参考文献的标准 `BibTeX` 条目如下：
-
-```bibtex
-@article{Frédéric Noo_1999,
-  author  = {Frédéric Noo and Michel Defrise and Rolf Clackdoyle},
-  title   = {Single-slice rebinning method for helical cone-beam CT},
-  journal = {Physics in Medicine & Biology},
+@article{noo1999single,
+  author  = {Noo, Fr{\'e}d{\'e}ric and Defrise, Michel and Clackdoyle, Rolf},
+  title   = {Single-slice rebinning method for helical cone-beam {CT}},
+  journal = {Physics in Medicine \& Biology},
   year    = {1999},
-  month   = feb,
   volume  = {44},
   number  = {2},
-  pages   = {561},
-  doi     = {10.1088/0031-9155/44/2/019},
-  url     = {https://doi.org/10.1088/0031-9155/44/2/019},
+  pages   = {561--570},
+  doi     = {10.1088/0031-9155/44/2/019}
+}
+
+@article{taguchi1998algorithm,
+  author  = {Taguchi, Katsuyuki and Aradate, Hiroshi},
+  title   = {Algorithm for image reconstruction in multi-slice helical {CT}},
+  journal = {Medical Physics},
+  year    = {1998},
+  volume  = {25},
+  number  = {4},
+  pages   = {550--561},
+  doi     = {10.1118/1.598230}
+}
+
+@article{schaller2000spiral,
+  author  = {Schaller, Stefan and Flohr, Thomas and Klingenbeck, Karin and Krause, J{\"u}rgen and Fuchs, Theobald and Kalender, Willi A.},
+  title   = {Spiral interpolation algorithm for multislice spiral {CT}. {I}. {Theory}},
+  journal = {IEEE Transactions on Medical Imaging},
+  year    = {2000},
+  volume  = {19},
+  number  = {9},
+  pages   = {822--834},
+  doi     = {10.1109/42.887832}
+}
+
+@article{ohnesorge2000efficient,
+  author  = {Ohnesorge, Bernd and Flohr, Thomas and Schwarz, Karina and Heiken, Jay P. and Bae, Kyongtae T.},
+  title   = {Efficient correction for {CT} image artifacts caused by objects extending outside the scan field of view},
+  journal = {Medical Physics},
+  year    = {2000},
+  volume  = {27},
+  number  = {1},
+  pages   = {39--46},
+  doi     = {10.1118/1.598855}
 }
 ```
-
----
-
-## 17. 结语
-
-好的 rebin 实现，关键不在于把公式写得多复杂，而在于三件事是否同时成立：
-
-- **几何解释正确**
-- **方向与索引一致**
-- **工程实现稳定可复现**
-
-当前项目的价值，正是在于把一条论文中的 single-slice rebin 思路，落成了一条可以直接处理 `DICOM-CT-PD` 数据、输出可重建 fan-beam sinogram 的工程流程。
-
-如果把它看作一个专业工程模块，那么它最核心的职责并不是“追求理论上最完美”，而是：
-
-> 在可接受的近似误差下，把复杂的 helical cone-beam 数据，可靠地整理成一个可验证、可重建、可调试的 fan-beam 表达。

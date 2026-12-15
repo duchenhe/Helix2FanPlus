@@ -1,73 +1,41 @@
 # 🌪️ Helix2Fan+
 
-> **Fast & Enhanced** helical cone-beam to flat-detector fan-beam rebinning for `DICOM-CT-PD` raw projections
+> **Fast & Enhanced** helical cone-beam to flat-detector 2D fan-beam rebinning and reconstruction for `DICOM-CT-PD` raw projections
 
-[中文说明](README_ZH.md)
+[中文说明](README_ZH.md) · [Rebinning Principle (中文推导)](REBINNING_PRINCIPLE.md)
 
-A CT geometry-processing project for raw projection data in the [DICOM-CT-PD](https://doi.org/10.1118/1.4935406) format. `Helix2Fan+` rebins **helical cone-beam projections** into **flat-detector 2D fan-beam projections**, and then reconstructs them slice by slice with fan-beam FBP.
+`Helix2Fan+` converts helical cone-beam CT raw projections in the [DICOM-CT-PD](https://doi.org/10.1118/1.4935406) format into **flat-detector 2D fan-beam sinograms**, paired with a GPU-accelerated slice-wise 2D reconstruction pipeline (`FBP`, `CG`, `ART`, `SART`, `SIRT`). Built as an engineering-focused continuation of [`faebstn96/helix2fan`](https://github.com/faebstn96/helix2fan), it focuses on:
 
-`Helix2Fan+` is, in essence, a cleaned up and engineering-oriented continuation of the original [`faebstn96/helix2fan`](https://github.com/faebstn96/helix2fan) project. The core method and functional goal remain aligned with the original repository, still centered on the **single-slice rebinning** pipeline; the main focus of this fork is:
-
-- **improving compatibility and reconstruction fidelity on real-world data**, especially GE scans with negative z-direction motion, vendor-aware sub-pixel center-of-rotation (`DetectorCentralElement`) calibration, and conjugate-ray helical interpolation (`180-MCI` + $\cos^2$ feathering + axial SSP `z`-filtering) to mitigate cavity windmill artifacts
-- **substantially accelerating the full rebinning workflow (≈100x+)** with streaming minimal-tag DICOM I/O, in-place buffer reuse, and cache-friendly vectorized operations
-
-This workflow is especially useful when you want to:
-
-- 🔄 rebin raw helical projections into a fan-beam-friendly representation
-- 🩻 generate sinograms for 2D fan-beam reconstruction
-- 🧠 validate geometry, direction, spacing, and reconstruction quality quickly
-
-_If you are developing CT reconstruction algorithms and want to validate them on real acquired sinogram data, but do not have easy access to such resources, this project may be helpful._
+- **Cross-vendor geometric accuracy & artifact suppression** — supporting both `Siemens` and negative-$z$ `GE` scans from [`LDCT-and-Projection-data`](https://doi.org/10.1002/mp.14594), with vendor-aware sub-pixel `DetectorCentralElement` calibration, conjugate-ray helical interpolation (`--rebin_mode mci180`), axial SSP `z`-filtering, and analytic fan-to-parallel 2D FBP.
+- **High-throughput processing (~100x+ faster than upstream)** — minimal-tag DICOM loading, in-place buffer reuse, shared-memory multithreading, L2-cached conjugate-frame evaluation, zero-copy `memmap` TIFF handoff, and in-VRAM sinogram transposition.
+- **Ready-to-use 2D sinograms for downstream research** — producing clean 2D fan-beam sinograms paired with calibrated NIfTI volumes (`spacing / origin / direction`) for dual-domain, iterative, or learned CT reconstruction experiments.
 
 ![Helix2Fan+ reconstruction preview](Figures/example_recon.png)
 
 ---
 
-## 📝 Changelog
-
-- **2026-12-15** — *Geometry, Rebinning & Reconstruction Quality Update*
-  - Added conjugate-ray `180-MCI` helical rebinning with $\cos^2$ feathering (`--rebin_mode mci180`), configurable axial SSP `z`-filtering (`--z_filter_fwhm`), and automatic half-pitch boundary cropping to suppress turn-handover sinogram seams, detector-row clamping, and windmill artifacts on cavity-rich GE slices.
-  - Refined cylindrical/spherical detector reparameterization and vendor-aware sub-pixel central-channel (`DetectorCentralElement`) mapping for Siemens and GE projections, and switched multi-worker rebinning to shared-memory threading.
-  - Added GPU fan-to-parallel analytic 2D FBP (`--fbp_mode exact`) and short-range raised-cosine edge extrapolation (`--antitruncation_channels`) to reduce peripheral radial HU droop and FOV boundary truncation rings.
-  - Aligned `carterbox/torch-radon` operators to native physical millimeter units (fixing `voxel_size != 1.0` double scaling), introduced scale-invariant residual line-search steps for `CG` and precomputed weights for `SIRT / SART / ART`, and added `int16` HU overflow protection, `requirements.txt`, and automated unit tests (`tests/test_pipeline.py`).
-- **2026-03-18** — *Initial `Helix2Fan+` Release*
-  - Refactored and streamlined the original `faebstn96/helix2fan` workflow for `DICOM-CT-PD` raw projections.
-  - Accelerated DICOM loading and SSRB rebinning (~100x+ speedup) via minimal-tag I/O, buffer preallocation, geometry caching, and vectorized detector interpolation.
-  - Added signed $z$-direction handling for GE negative-$z$ helical scans in `LDCT-and-Projection-data`, GPU 2D fan-beam reconstruction (`FBP / CG / ART / SART / SIRT`) via `carterbox/torch-radon`, and NIfTI spatial metadata export.
-
----
-
-## ✨ Overview
-
-The project centers around two main scripts:
-
-### 1. `helical_to_fanbeam.py`
-
-Rebins raw helical cone-beam projections into flat-detector fan-beam projections.
-
-### 2. `recon_from_rebined_fanbeam_sino.py`
-
-Reconstructs the rebinned fan-beam sinograms slice by slice using FBP and exports HU volumes.
-
-Classic iterative methods are also available: `CG`, `ART`, `SART`, and `SIRT`.
-
----
-
 ## 🚀 Quick Start
 
-If your environment is already set up, you can start with the two commands below right away; dependencies, project background, and additional notes are provided later in the document.
+### 1. Environment Setup
 
-### Step 1. Rebin helical projections
+```bash
+pip install -r requirements.txt
+```
+
+- **Rebinning (`helical_to_fanbeam.py`) runs purely on CPU** and does not require CUDA or `torch-radon`.
+- **Reconstruction (`recon_from_rebined_fanbeam_sino.py`)** uses the CUDA build of [`carterbox/torch-radon`](https://github.com/carterbox/torch-radon). You may also feed the exported `*_flat_fan_projections.tif` / `.nii.gz` sinograms into any other 2D fan-beam backend (`ASTRA`, `TIGRE`, `CIL`, etc.).
+
+### 2. Rebin Helical Projections
 
 ```bash
 python helical_to_fanbeam.py \
   --path_dicom /path/to/dicom_ct_pd_folder \
   --path_out out \
   --scan_id scan_001 \
-  --n_jobs 4
+  --n_jobs 8
 ```
 
-### Step 2. Reconstruct fan-beam slices
+### 3. Reconstruct 2D Fan-Beam Slices
 
 ```bash
 python recon_from_rebined_fanbeam_sino.py \
@@ -82,239 +50,155 @@ python recon_from_rebined_fanbeam_sino.py \
 
 ---
 
-## 🧬 Project Lineage
+## ⚡ Key Improvements Over Upstream
 
-This is not a separate method built from scratch. It is a **practical fork that preserves the original `helix2fan` methodology**.
+### 1. Runtime & Memory Efficiency
+`DICOM-CT-PD` scans typically consist of over $10^4$ small per-view DICOM files. This fork accelerates both I/O and computation by:
+- reading only minimal required DICOM tags into preallocated `float32` buffers (reused in-place during curved-to-flat rebinning);
+- replacing per-pixel Python loops and process-pool array serialization with vectorized NumPy kernels, shared-memory threading, and L2-cached 2D conjugate detector frames;
+- using contiguous `tifffile.memmap` loading and GPU-side sinogram transposition, reducing full-volume (> $512^3$) 2D FBP reconstruction to ~1 second on a single modern GPU.
 
-What it inherits from the original project is the central workflow:
+### 2. Multi-Vendor Geometry & Helical Artifact Mitigation
+To handle clinical `Siemens` and `GE` scans (including negative-$z$ table progression and high helical pitch in `LDCT-and-Projection-data`), this fork introduces:
+- **Signed $z$-progression & boundary cropping**: preserves negative-$z$ scan direction, fits table pitch robustly, and automatically crops incomplete half-pitch scan margins;
+- **Detector geometry & sub-pixel COR calibration**: exact cylindrical/spherical ray-detector intersection and vendor-aware 0-based `DetectorCentralElement` mapping;
+- **Conjugate-ray cone-beam rebinning & axial `z`-filtering**: combines single-slice cone-beam rebinning (`Noo et al., 1999`) with multi-slice $180^\circ$ complementary-ray interpolation and $\cos^2$ feathering (`Taguchi & Aradate, 1998`; `Schaller et al., 2000`) plus configurable triangular SSP `z`-filtering (`--z_filter_fwhm auto`) to suppress turn-handover sinogram seams, row clamping, and cavity windmill artifacts;
+- **Analytic fan-to-parallel 2D FBP & anti-truncation filtering**: resamples flat-fan sinograms onto an exact parallel-beam grid on GPU (`--fbp_mode exact`) to avoid `FanBeam.backward` peripheral radial HU droop, paired with short-range raised-cosine edge extrapolation (`Ohnesorge et al., 2000`, `--antitruncation_channels 28`) to suppress FOV boundary truncation rings.
 
-- start from raw `DICOM-CT-PD` projections
-- rebin helical cone-beam data into flat-detector 2D fan-beam data
-- reconstruct the rebinned data with conventional 2D fan-beam reconstruction tools
-
-If you already know the original `helix2fan`, this repository is best understood as:
-
-> `Helix2Fan+` is a version that keeps the same methodological backbone, while substantially improving runtime, dataset compatibility, and engineering polish.
-
----
-
-## ⚡ What Is Improved In This Fork?
-
-Compared with the original repository, this fork focuses on two major practical improvements.
-
-### 1. Much faster runtime
-
-`DICOM-CT-PD` data typically consists of **many very small files**, which makes naive loading and rebinning unnecessarily slow.  
-This fork introduces systematic optimizations in both the **I/O stage** and the **rebinning stage**, including:
-
-- reading only the minimal DICOM tags required
-- preallocating projection arrays
-- caching geometry terms, interpolation indices, and weights
-- replacing Python-side loops with vectorized operations
-- using shared-memory threading instead of process-based large-array serialization
-
-In the target datasets and test environment used for this project, end-to-end rebinning time was reduced from the **tens-of-minutes range down to the tens-of-seconds range**.  
-Absolute speed still depends on hardware, storage throughput, and projection count, but the runtime improvement is one of the main reasons this fork exists.
-
-### 2. Support for GE scans with negative z-direction motion
-
-This fork explicitly improves compatibility with GE projection data from the public  
-[`LDCT-and-Projection-data`](https://doi.org/10.1002/mp.14594)  
-dataset.
-
-For these scans, the source trajectory can move along the **negative z direction**, which means:
-
-- `StartPosition` and `EndPosition` may both be negative
-- but the critical issue is not the sign itself
-- it is whether the **scan direction** is preserved correctly during rebinning
-
-This repository therefore adds handling for:
-
-- signed rebinned z spacing and automatic cropping of incomplete half-pitch scan boundary margins
-- cylindrical/spherical detector intersection and vendor-aware sub-pixel central channel calibration (`DetectorCentralElement`)
-- **conjugate-ray cone-beam $180^\circ\text{MCI}$ rebinning with $\cos^2$ feathering** and configurable axial SSP `z`-filtering (`--rebin_mode mci180 --z_filter_fwhm auto`) to suppress turn-handover sinogram seams, detector row clamping, and cavity windmill artifacts on GE scans
-- **analytic GPU fan-to-parallel 2D FBP** (`--fbp_mode exact`) with short-range raised-cosine edge extrapolation (`--antitruncation_channels`) to reduce peripheral radial HU droop and FOV truncation rings
-
-As a result, this version is significantly more reliable on GE scans from `LDCT-and-Projection-data` that progress along negative z.
+For a full mathematical and geometric walkthrough, see [REBINNING_PRINCIPLE.md](REBINNING_PRINCIPLE.md).
 
 ---
 
-## 🌟 Features
+## 🧭 CLI Reference
 
-- Reads `DICOM-CT-PD` projections and private geometry tags directly
-- Supports `helical cone-beam → flat fan-beam` rebinning
-- Handles vendor-specific detector-row conventions such as `Siemens / GE`
-- Exports `TIFF + NIfTI + JSON metadata`
-- Writes `spacing / direction / origin` into reconstructed NIfTI volumes
-- Includes performance-oriented optimizations for large collections of small DICOM files
+### 1. `helical_to_fanbeam.py`
+
+| Argument | Description |
+| --- | --- |
+| `--path_dicom` | Input `DICOM-CT-PD` raw projection directory |
+| `--path_out` | Output directory (default: `out`) |
+| `--scan_id` | Output filename prefix (default: `scan_001`) |
+| `--idx_proj_start` / `--idx_proj_stop` | Projection index slice `[start, stop)`; defaults to full scan (`0` to `None`) |
+| `--rebin_mode` | `mci180` (default, conjugate-ray $\cos^2$ feathered) or `ssrb360` (full-scan single-turn SSRB) |
+| `--z_filter_fwhm` | Axial triangular SSP filter width in mm (`auto`: `1.15` for non-FFS GE, `0.0` for z-FFS Siemens) |
+| `--z_spacing` | Rebinned axial slice spacing in mm (`1.0` default, or `native` for isocenter row thickness) |
+| `--no_crop_valid_z` | Keep incomplete half-pitch boundary slices at scan start and end |
+| `--save_all` | Also export intermediate curved-helical and flat-helical stacks |
+| `--n_jobs` / `--no_multiprocessing` | Worker thread count for I/O and rebinning (default: `8`) / serial fallback |
+
+**Outputs:**
+- `*_flat_fan_projections.tif` — float32 3D sinogram `[rotview, nu, nz_rebinned]` with JSON geometry metadata embedded in the TIFF `ImageDescription` tag
+- `*_flat_fan_projections.nii.gz` — NIfTI sinogram volume (plus intermediate stacks when `--save_all` is set)
+
+### 2. `recon_from_rebined_fanbeam_sino.py`
+
+| Argument | Description |
+| --- | --- |
+| `--path_proj` | Input `*_flat_fan_projections.tif` generated by Step 1 |
+| `--path_out` / `--scan_id` | Output directory and filename prefix |
+| `--image_size` / `--voxel_size` | In-plane matrix size (default: `512`) and physical voxel size in mm (default: `1.0`) |
+| `--center_x` / `--center_y` | Target reconstruction FOV center offset `[mm]` relative to gantry isocenter |
+| `--method` | `fbp` (default), `cg`, `art`, `sart`, or `sirt` |
+| `--fbp_mode` | `exact` (default, GPU fan-to-parallel analytic 2D FBP) or `fanbeam_adjoint` |
+| `--fbp_filter` | `hann` (default), `hamming`, `cosine`, `shepp-logan`, `ramp` / `ram-lak` |
+| `--antitruncation_channels` | Short-range cosine edge extrapolation width in channels (`28` default, `0` to disable) |
+| `--num_iters` / `--relaxation` / `--num_subsets` | Iteration count (`20`), relaxation (`1.0`), and ordered subsets (`8`, for `SART`) |
+| `--enforce_nonnegativity` | Clamp iterative updates to $\mu \ge 0$ |
+| `--batch_size` | Number of slices reconstructed per GPU batch (default: `32`) |
+| `--flip_u_for_recon` / `--device` | Detector-`u` orientation (`auto` default, `true`, `false`) / device (`auto`, `cuda`) |
+
+**Outputs:**
+- `*_recon_HU_<tag>_<voxel_size>.nii.gz` & `*_recon_<tag>_<voxel_size>.nii.gz` — calibrated `int16` HU and `float32` linear attenuation ($\mu$, $\text{mm}^{-1}$) NIfTI volumes with spatial `spacing / origin / direction`
+- `*_recon_<tag>.tif`, `*_metadata.json`, and `example_recon.png`
 
 ---
 
-## 🗂️ Project Layout
+## 🗂️ Project Layout & Testing
 
 ```text
 .
-├── helical_to_fanbeam.py
-├── recon_from_rebined_fanbeam_sino.py
-├── requirements.txt
-├── REBINNING_PRINCIPLE.md
-├── tests
-│   └── test_pipeline.py
-└── utils
-    ├── helper.py
-    ├── iterative_reconstruction.py
-    ├── read_data.py
-    ├── rebinning_functions.py
-    └── recon_utils.py
+├── helical_to_fanbeam.py              # Stage 1: DICOM-CT-PD loading & helical -> 2D fan-beam rebinning
+├── recon_from_rebined_fanbeam_sino.py # Stage 2: GPU 2D FBP / iterative reconstruction & NIfTI/HU export
+├── requirements.txt                   # Python package dependencies
+├── REBINNING_PRINCIPLE.md             # Geometric & mathematical derivation
+├── tests/
+│   └── test_pipeline.py               # Automated geometry, rebinning, I/O, and GPU scale-invariance tests
+└── utils/
+    ├── helper.py                      # Contiguous TIFF (memmap) & JSON metadata I/O
+    ├── iterative_reconstruction.py    # GPU fan-to-parallel FBP, anti-truncation filter & CG/SIRT/SART/ART
+    ├── read_data.py                   # Streaming minimal-tag DICOM-CT-PD reader & geometry parser
+    ├── rebinning_functions.py         # Curved-to-flat & mci180 / ssrb360 trajectory rebinning kernels
+    └── recon_utils.py                 # NIfTI coordinate metadata & preview rendering
+```
+
+Run the automated test suite with:
+
+```bash
+python tests/test_pipeline.py
 ```
 
 ---
 
-## 📦 Dependencies
+## 📝 Changelog
 
-Core dependencies:
-
-- `numpy`
-- `pydicom`
-- `tifffile`
-- `SimpleITK`
-- `joblib`
-- `tqdm`
-- `matplotlib`
-- `torch`
-- `carterbox/torch-radon`
-
-Notes:
-
-- `torch-radon` here specifically refers to [`carterbox/torch-radon`](https://github.com/carterbox/torch-radon)
-- This dependency is only required for reconstruction
-- The current setup uses the CUDA build of `carterbox/torch-radon`, so reconstruction expects a working CUDA environment
-- You can also replace it with another fan-beam reconstruction backend you are more comfortable with, including `astra toolbox`, `TIGRE`, `CIL`, and others.
+- **2026-12-15** — *Geometry Calibration, Conjugate-Ray Rebinning & Analytic Reconstruction Update*
+  - Added conjugate-ray `180-MCI` helical rebinning with $\cos^2$ feathering (`--rebin_mode mci180`), fused L2-cached 3-tap axial SSP `z`-filtering (`--z_filter_fwhm`), half-pitch boundary cropping, and vendor-aware sub-pixel `DetectorCentralElement` calibration to suppress turn-handover sinogram seams and cavity windmill artifacts.
+  - Added GPU fan-to-parallel analytic 2D FBP (`--fbp_mode exact`) and short-range cosine edge extrapolation (`--antitruncation_channels`) to reduce peripheral radial HU droop and FOV boundary truncation rings.
+  - Aligned `carterbox/torch-radon` operators to native physical millimeter units, added scale-invariant residual line search for `CG` and precomputed weights for `SIRT / SART / ART`, accelerated I/O with contiguous `tifffile.memmap` and in-VRAM sinogram transposition, and added `int16` HU overflow protection, `requirements.txt`, and `tests/test_pipeline.py`.
+- **2026-03-18** — *Initial `Helix2Fan+` Release*
+  - Refactored `faebstn96/helix2fan` for `DICOM-CT-PD` projections, achieving ~100x+ faster loading and SSRB rebinning via minimal-tag DICOM I/O, array preallocation, geometry caching, and vectorization.
+  - Added signed $z$-direction handling for negative-$z$ GE scans in `LDCT-and-Projection-data`, GPU 2D fan-beam reconstruction (`FBP / CG / ART / SART / SIRT`), and NIfTI spatial geometry export.
 
 ---
 
-## 🧭 Rebinning
+## 🙏 Acknowledgements & References
 
-Script: `helical_to_fanbeam.py`
+This repository builds directly upon the problem formulation and original implementation of [`faebstn96/helix2fan`](https://github.com/faebstn96/helix2fan) (Wagner et al., [*ISBI 2023*](https://doi.org/10.1109/ISBI53787.2023.10230511)), and was developed and validated using the public clinical dataset [`LDCT-and-Projection-data`](https://doi.org/10.1002/mp.14594) (Moen et al., *Medical Physics*, 2021).
 
-Responsibilities:
-
-- load raw `DICOM-CT-PD` helical projections
-- parse acquisition geometry
-- perform `curved detector → flat detector` rebinning
-- perform `helical trajectory → fan-beam trajectory` rebinning
-
-Common arguments:
-
-| Argument | Description |
-| --- | --- |
-| `--path_dicom` | Input projection folder |
-| `--path_out` | Output directory |
-| `--scan_id` | Output filename prefix |
-| `--idx_proj_start` | First projection index |
-| `--idx_proj_stop` | End projection index (exclusive; defaults to all projections) |
-| `--rebin_mode` | `mci180` (default, conjugate-ray feathered) or `ssrb360` |
-| `--z_filter_fwhm` | Axial SSP triangular filter width in mm (`auto`: 1.15 mm for non-FFS GE, 0.0 for z-FFS Siemens) |
-| `--z_spacing` | Rebinned slice spacing in mm (`1.0` default, or `native`) |
-| `--no_crop_valid_z` | Keep incomplete half-pitch boundary slices at scan start/end |
-| `--save_all` | Save intermediate results |
-| `--no_multiprocessing` | Disable threaded rebinning |
-| `--n_jobs` | Number of worker threads for loading and rebinning |
-
-Main outputs:
-
-- `*_flat_fan_projections.tif`
-- `*_flat_fan_projections.nii.gz`
-- `*_metadata.json`
-
----
-
-## 🧩 Reconstruction
-
-Script: `recon_from_rebined_fanbeam_sino.py`
-
-Responsibilities:
-
-- load rebinned fan-beam sinograms
-- run 2D FBP slice by slice
-- support `FBP / CG / ART / SART / SIRT`
-- export floating-point and HU reconstructions
-- attach geometry metadata to NIfTI outputs
-
-Common arguments:
-
-| Argument | Description |
-| --- | --- |
-| `--path_proj` | Input fan-beam TIFF |
-| `--path_out` | Output directory |
-| `--scan_id` | Output filename prefix |
-| `--image_size` | Reconstructed image size |
-| `--voxel_size` | Reconstruction voxel size in mm |
-| `--center_x` / `--center_y` | Reconstruction target center offset in mm |
-| `--method` | Reconstruction method: `fbp / cg / art / sart / sirt` |
-| `--fbp_mode` | `exact` (default, GPU fan-to-parallel analytic FBP) or `fanbeam_adjoint` |
-| `--antitruncation_channels` | Raised-cosine edge extrapolation width to suppress FOV truncation rings (`28` default, `0` off) |
-| `--num_iters` | Number of iterations for iterative methods |
-| `--relaxation` | Relaxation parameter for `ART / SART / SIRT` |
-| `--num_subsets` | Number of ordered subsets for `SART` |
-| `--batch_size` | Number of slices reconstructed together |
-| `--enforce_nonnegativity` | Clamp iterative updates to non-negative values |
-| `--flip_u_for_recon` | Whether to flip detector-u, defaults to auto |
-| `--fbp_filter` | FBP filter |
-| `--device` | `auto` or `cuda` |
-
-Main outputs:
-
-- `*_recon_HU_<filter>_<voxel_size>.nii.gz`
-- `*_recon_<filter>_<voxel_size>.nii.gz`
-- `*_recon_<filter>.tif`
-- `*_metadata.json`
-- `example_recon.png`
-
----
-
-## 🎯 Recommended Use Cases
-
-- raw CT projection geometry research
-- fan-beam reconstruction experiments
-- investigating vendor-specific raw projection conventions
-- building a helical → fan-beam preprocessing pipeline
-
----
-
-## 🙏 Acknowledgements
-
-The core method, original implementation path, and problem setting of this project come directly from:
-
-- the original repository: [`faebstn96/helix2fan`](https://github.com/faebstn96/helix2fan)
-- the associated paper: Wagner et al., *On the Benefit of Dual-domain Denoising in a Self-Supervised Low-dose CT Setting*, ISBI 2023  
-  DOI: <https://doi.org/10.1109/ISBI53787.2023.10230511>
-
-This fork also relies heavily on the public dataset used for testing and compatibility work:
-
-- Moen et al., *Low-dose CT image and projection dataset*, *Medical Physics*  
-  DOI: <https://doi.org/10.1002/mp.14594>
-
-Many thanks to the authors of the original `helix2fan` project, the associated publication, and the maintainers of `LDCT-and-Projection-data`.  
-This repository should be viewed as an engineering-focused enhancement of the original method rather than a replacement for it.
-
----
-
-## 📚 Reference
-
-The single-slice rebinning implementation in this project primarily follows the paper below. For consistent citation across code, documentation, and reports, the standard `BibTeX` entry is provided here directly:
+Key methodological references for the rebinning and artifact-mitigation algorithms implemented in this repository:
 
 ```bibtex
-@article{Frédéric Noo_1999,
-  author  = {Frédéric Noo and Michel Defrise and Rolf Clackdoyle},
-  title   = {Single-slice rebinning method for helical cone-beam CT},
-  journal = {Physics in Medicine & Biology},
+@article{noo1999single,
+  author  = {Noo, Fr{\'e}d{\'e}ric and Defrise, Michel and Clackdoyle, Rolf},
+  title   = {Single-slice rebinning method for helical cone-beam {CT}},
+  journal = {Physics in Medicine \& Biology},
   year    = {1999},
-  month   = feb,
   volume  = {44},
   number  = {2},
-  pages   = {561},
-  doi     = {10.1088/0031-9155/44/2/019},
-  url     = {https://doi.org/10.1088/0031-9155/44/2/019},
+  pages   = {561--570},
+  doi     = {10.1088/0031-9155/44/2/019}
+}
+
+@article{taguchi1998algorithm,
+  author  = {Taguchi, Katsuyuki and Aradate, Hiroshi},
+  title   = {Algorithm for image reconstruction in multi-slice helical {CT}},
+  journal = {Medical Physics},
+  year    = {1998},
+  volume  = {25},
+  number  = {4},
+  pages   = {550--561},
+  doi     = {10.1118/1.598230}
+}
+
+@article{schaller2000spiral,
+  author  = {Schaller, Stefan and Flohr, Thomas and Klingenbeck, Karin and Krause, J{\"u}rgen and Fuchs, Theobald and Kalender, Willi A.},
+  title   = {Spiral interpolation algorithm for multislice spiral {CT}. {I}. {Theory}},
+  journal = {IEEE Transactions on Medical Imaging},
+  year    = {2000},
+  volume  = {19},
+  number  = {9},
+  pages   = {822--834},
+  doi     = {10.1109/42.887832}
+}
+
+@article{ohnesorge2000efficient,
+  author  = {Ohnesorge, Bernd and Flohr, Thomas and Schwarz, Karina and Heiken, Jay P. and Bae, Kyongtae T.},
+  title   = {Efficient correction for {CT} image artifacts caused by objects extending outside the scan field of view},
+  journal = {Medical Physics},
+  year    = {2000},
+  volume  = {27},
+  number  = {1},
+  pages   = {39--46},
+  doi     = {10.1118/1.598855}
 }
 ```
