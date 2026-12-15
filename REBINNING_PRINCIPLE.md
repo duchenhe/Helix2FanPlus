@@ -18,6 +18,8 @@
 2. **螺旋轨迹重排（Helical Cone-Beam Trajectory → 2D Fan-Beam Stack）**：结合单层锥束重排（SSRB）行映射、多排 $180^\circ$ 对向共轭射线插值、 $\cos^2$ 平滑羽化与轴向 SSP `z`-filtering，为每个目标轴向切片 $z$ 构建完整 $2\pi$ 扇束正弦图；
 3. **2D 解析/迭代重建衔接**：通过双射扇束-平行束重采样 FBP 与短程余弦边缘外推滤波，在改善外周径向 HU 跌落与视野截断亮环的同时输出物理定标体数据。
 
+![Helix2Fan+ 两阶段几何重排原理总览](Figures/rebin_geometry_stages.png)
+
 ---
 
 ## 2. 数据布局与核心几何量
@@ -201,6 +203,8 @@ $$
 - **无轴向飞焦点的扫描（如 GE Discovery CT750 HD， $\Delta z_{\text{FFS}} = 0$ ）**：默认取 $\Delta_{\text{FWHM}} = 1.15\text{ mm}$ （对齐临床 `1.25 mm` 薄层标称 SSP），有效压制气腔边缘剩余的排间混叠细风车纹；
 - **带轴向飞焦点的扫描（如 Siemens Definition AS+， $\Delta z_{\text{FFS}} \ne 0$ ）**：奇偶帧焦点轴向交替偏转已使物理轴向采样密度翻倍，默认取 $\Delta_{\text{FWHM}} = 0.0\text{ mm}$ ，在保持低伪影的同时保留飞焦点带来的高纵轴空间分辨率。
 
+![共轭射线 180-MCI 羽化与轴向 SSP z-filtering 抗伪影机制](Figures/mci180_conjugate_feathering.png)
+
 ---
 
 ## 6. 与下游 2D 重建的几何衔接
@@ -220,6 +224,8 @@ $$
 ### 6.2 短程余弦边缘抗截断外推（`--antitruncation_channels`，`ohnesorge2000efficient`）
 
 当大体型患者双肩或检查床超出探测器横向扫描视野（SFOV）时，正弦图边界非零截断经斜坡高通滤波后会产生高达 $+1500\text{ HU}$ 以上的刺眼边缘亮环。滤波前在左右探测器边界外采用 $N_{\text{ext}} = 28$ 通道（约 $20\text{ mm}$ ）的 $\cos^2$ 对称平滑衰减外推再补零做 FFT，可在抑制截断亮环的同时避免过长虚拟组织外推向视野内部引入负向 HU 偏移。
+
+![扇转平解析反投影与超视野抗截断滤波](Figures/recon_fan2par_antitruncation.png)
 
 ### 6.3 尺度无关残差线搜索 `CG` 与物理毫米直传
 
