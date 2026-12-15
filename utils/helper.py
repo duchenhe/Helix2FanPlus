@@ -1,5 +1,6 @@
 import json
 
+import numpy as np
 import tifffile
 
 
@@ -13,8 +14,14 @@ def load_tiff_stack_with_metadata(file):
         raise FileNotFoundError("File has to be tif.")
 
     with tifffile.TiffFile(file) as tif:
-        data = tif.asarray()
-        metadata = tif.pages[0].tags["ImageDescription"].value
+        try:
+            metadata = tif.pages[0].tags["ImageDescription"].value
+        except KeyError:
+            metadata = None
+        try:
+            data = tifffile.memmap(file, mode="r")
+        except Exception:
+            data = tif.asarray()
 
     # 优先按标准 JSON 解析；如果历史文件里使用了 Python dict 风格字符串，
     # 则退化到一次简单的引号修正，以兼容旧输出。
@@ -34,16 +41,16 @@ def load_tiff_stack_with_metadata(file):
 
 
 def save_to_tiff_stack(array, file):
-    """保存不带 metadata 的 TIFF stack。"""
+    """保存不带 metadata 的连续存储 3D TIFF stack。"""
     if not file.parent.is_dir():
         file.parent.mkdir(parents=True, exist_ok=True)
     if not (file.name.endswith(".tif") or file.name.endswith(".tiff")):
         raise FileNotFoundError("File has to be tif.")
-    tifffile.imwrite(file, array)
+    tifffile.imwrite(file, np.ascontiguousarray(array), photometric="minisblack", metadata=None)
 
 
 def save_to_tiff_stack_with_metadata(array, file, metadata):
-    """保存带 metadata 的 TIFF stack。
+    """保存带 metadata 的连续存储 3D TIFF stack（支持下游 `tifffile.memmap` 零拷贝秒读）。
 
     metadata 会序列化为 JSON 并写入 TIFF description，便于后续重建直接复用。
     """
@@ -52,7 +59,13 @@ def save_to_tiff_stack_with_metadata(array, file, metadata):
     if not (file.name.endswith(".tif") or file.name.endswith(".tiff")):
         raise FileNotFoundError("File has to be tif.")
     metadata_json = json.dumps(metadata, ensure_ascii=False)
-    tifffile.imwrite(file, array, description=metadata_json)
+    tifffile.imwrite(
+        file,
+        np.ascontiguousarray(array),
+        description=metadata_json,
+        photometric="minisblack",
+        metadata=None,
+    )
 
 
 def save_to_json(params, file):

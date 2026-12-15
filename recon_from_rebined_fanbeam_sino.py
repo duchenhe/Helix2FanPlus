@@ -62,27 +62,54 @@ def _reconstruct_volume(args, projections, metadata, flip_u_for_recon, device):
         device=device,
     )
 
-    recon_batches = []
-    batch_iterator = range(0, projections.shape[2], batch_size)
+    num_slices = int(projections.shape[2])
+    image_size = int(args.image_size)
+    det_count = int(projections.shape[1])
+    antitrunc_ch = int(getattr(args, "antitruncation_channels", 28))
+
+    # 当显存充裕时，一次性将连续 `[angle, det, slice]` 正弦图拷入 GPU 并在显存内完成高速 `permute(2, 0, 1)`，
+    # 避免 CPU 端在末尾维度跨步切片导致的数十秒缓存失配开销（显存不足时自动退化为逐 batch 传输）。
+    gpu_sinograms_all = None
+    if str(device).startswith("cuda") and torch.cuda.is_available():
+        try:
+            dev_obj = torch.device(device)
+            dev_idx = torch.cuda.current_device() if dev_obj.index is None else dev_obj.index
+            free_vram, _ = torch.cuda.mem_get_info(dev_idx)
+            proj_bytes = int(np.prod(projections.shape)) * 4
+            if proj_bytes * 2.5 + (512 * 1024 * 1024) < free_vram:
+                sino_host = np.array(projections, dtype=np.float32, copy=not projections.flags.writeable)
+                sino_gpu = torch.from_numpy(sino_host).to(device=device, dtype=torch.float32)
+                if flip_u_for_recon:
+                    sino_gpu = torch.flip(sino_gpu, dims=[1])
+                gpu_sinograms_all = sino_gpu.permute(2, 0, 1).contiguous()
+                del sino_gpu
+        except Exception:
+            gpu_sinograms_all = None
+
+    recon_out = np.empty((num_slices, image_size, image_size), dtype=np.float32)
+    batch_iterator = range(0, num_slices, batch_size)
     desc = f"Reconstructing slices ({method})"
 
     for start_idx in tqdm(batch_iterator, desc=desc):
-        stop_idx = min(start_idx + batch_size, projections.shape[2])
-        sinogram_batch = prepare_sinogram_batch(
-            projections,
-            start_idx,
-            stop_idx,
-            flip_u_for_recon=flip_u_for_recon,
-            device=device,
-        )
+        stop_idx = min(start_idx + batch_size, num_slices)
+        if gpu_sinograms_all is not None:
+            sinogram_batch = gpu_sinograms_all[start_idx:stop_idx]
+        else:
+            sinogram_batch = prepare_sinogram_batch(
+                projections,
+                start_idx,
+                stop_idx,
+                flip_u_for_recon=flip_u_for_recon,
+                device=device,
+            )
 
         with torch.no_grad():
             recon_batch = reconstruct_batch(
                 radon=radon,
                 sinograms=sinogram_batch,
                 method=method,
-                image_size=args.image_size,
-                det_count=projections.shape[1],
+                image_size=image_size,
+                det_count=det_count,
                 num_iters=args.num_iters,
                 relaxation=args.relaxation,
                 num_subsets=args.num_subsets,
@@ -90,20 +117,24 @@ def _reconstruct_volume(args, projections, metadata, flip_u_for_recon, device):
                 enforce_nonnegativity=args.enforce_nonnegativity,
                 fbp_mode=fbp_mode,
                 fan_to_par_ctx=fan_to_par_ctx,
-                antitruncation_channels=getattr(args, "antitruncation_channels", 28),
+                antitruncation_channels=antitrunc_ch,
                 precomputed_weights=precomputed_weights,
             )
 
-        recon_batches.append(recon_batch.detach().cpu().numpy())
+        recon_out[start_idx:stop_idx] = recon_batch.detach().cpu().numpy()
 
-    return np.concatenate(recon_batches, axis=0).astype(np.float32, copy=False)
+    return recon_out
 
 
 def _convert_to_hu(recon, metadata):
-    """按水线衰减系数换算为 HU，并做 `int16` 上下界钳位防止高密度金属溢出回绕。"""
+    """按水线衰减系数在 `float32` 原位空间换算为 HU，并做 `int16` 饱和钳位防止高密度金属溢出回绕。"""
     hu_factor = float(metadata.get("hu_factor", 0.0186))
-    hu_float = np.rint(1000.0 * ((recon - hu_factor) / hu_factor))
-    return np.clip(hu_float, -32768.0, 32767.0).astype(np.int16)
+    scale = np.float32(1000.0 / hu_factor)
+    hu_float = np.asarray(recon, dtype=np.float32) * scale
+    hu_float -= np.float32(1000.0)
+    np.rint(hu_float, out=hu_float)
+    np.clip(hu_float, -32768.0, 32767.0, out=hu_float)
+    return hu_float.astype(np.int16)
 
 
 def _save_reconstruction_outputs(
@@ -243,7 +274,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--batch_size",
         type=int,
-        default=16,
+        default=32,
         help="Number of slices reconstructed together as one torch-radon batch.",
     )
     parser.add_argument(

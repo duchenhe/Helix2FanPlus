@@ -200,9 +200,27 @@ def test_gpu_voxel_size_invariance_and_exact_fbp():
     )
 
 
+def test_tiff_metadata_memmap_roundtrip():
+    import tempfile
+    from utils.helper import load_tiff_stack_with_metadata, save_to_tiff_stack, save_to_tiff_stack_with_metadata
+
+    arr = np.linspace(-1.0, 2.5, 4 * 5 * 6, dtype=np.float32).reshape(4, 5, 6)
+    meta_in = {"scan_id": "test_01", "dso": 538.52, "angles": [0.0, 1.57]}
+    with tempfile.TemporaryDirectory() as td:
+        p1 = Path(td) / "sino.tif"
+        p2 = Path(td) / "recon.tif"
+        save_to_tiff_stack_with_metadata(arr, p1, meta_in)
+        loaded, meta_out = load_tiff_stack_with_metadata(p1)
+        assert np.allclose(np.asarray(loaded), arr)
+        assert meta_out["scan_id"] == "test_01" and np.isclose(meta_out["dso"], 538.52)
+        save_to_tiff_stack(arr.astype(np.int16), p2)
+        assert p2.is_file()
+
+
 if __name__ == "__main__":
     test_vendor_detector_center_mapping()
     test_mci180_eliminates_sinogram_seam_and_clamping()
     test_hu_overflow_protection()
+    test_tiff_metadata_memmap_roundtrip()
     test_gpu_voxel_size_invariance_and_exact_fbp()
     print("ALL TESTS PASSED SUCCESSFULLY!")
