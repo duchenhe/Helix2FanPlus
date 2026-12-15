@@ -102,12 +102,12 @@ python recon_from_rebined_fanbeam_sino.py \
 | `--fbp_filter` | FBP 滤波器：`hann`（默认）、`hamming`、`cosine`、`shepp-logan`、`ramp` / `ram-lak` |
 | `--antitruncation_channels` | 抑制视野边缘截断亮环的短程余弦外推通道数（默认 `28`，设 `0` 关闭） |
 | `--num_iters` / `--relaxation` / `--num_subsets` | 迭代次数（`20`）、松弛因子（`1.0`）与 `SART` 有序子集数（`8`） |
-| `--enforce_nonnegativity` | 对迭代更新施加非负约束（$\mu \ge 0$） |
+| `--enforce_nonnegativity` | 对迭代更新施加非负约束（ $\mu \ge 0$ ） |
 | `--batch_size` | 单次 GPU 批处理重建层数（默认 `32`） |
 | `--flip_u_for_recon` / `--device` | 探测器 `u` 方向翻转策略（默认 `auto`）与计算设备（`auto` / `cuda`） |
 
 **输出文件：**
-- `*_recon_HU_<tag>_<voxel_size>.nii.gz` 与 `*_recon_<tag>_<voxel_size>.nii.gz` — 写入空间 `spacing / origin / direction` 的定标 `int16` HU 体数据与 `float32` 线衰减系数（$\mu$, $\text{mm}^{-1}$）体数据
+- `*_recon_HU_<tag>_<voxel_size>.nii.gz` 与 `*_recon_<tag>_<voxel_size>.nii.gz` — 写入空间 `spacing / origin / direction` 的定标 `int16` HU 体数据与 `float32` 线衰减系数（ $\mu$, $\text{mm}^{-1}$ ）体数据
 - `*_recon_<tag>.tif`、`*_metadata.json` 与中间层预览图 `example_recon.png`
 
 ---
