@@ -8,8 +8,8 @@ A CT geometry-processing project for raw projection data in the [DICOM-CT-PD](ht
 
 `Helix2Fan+` is, in essence, a cleaned up and engineering-oriented continuation of the original [`faebstn96/helix2fan`](https://github.com/faebstn96/helix2fan) project. The core method and functional goal remain aligned with the original repository, still centered on the **single-slice rebinning** pipeline; the main focus of this fork is:
 
-- **improving compatibility with real-world data**, especially GE scans with negative z-direction motion
-- **substantially accelerating the full rebinning workflow (≈100x)** to better match practical research and development needs
+- **improving compatibility and reconstruction fidelity on real-world data**, especially GE scans with negative z-direction motion, vendor-aware sub-pixel center-of-rotation (`DetectorCentralElement`) calibration, and conjugate-ray helical interpolation (`180-MCI` + $\cos^2$ feathering + axial SSP `z`-filtering) to mitigate cavity windmill artifacts
+- **substantially accelerating the full rebinning workflow (≈100x+)** with streaming minimal-tag DICOM I/O, in-place buffer reuse, and cache-friendly vectorized operations
 
 This workflow is especially useful when you want to:
 
@@ -20,6 +20,20 @@ This workflow is especially useful when you want to:
 _If you are developing CT reconstruction algorithms and want to validate them on real acquired sinogram data, but do not have easy access to such resources, this project may be helpful._
 
 ![Helix2Fan+ reconstruction preview](Figures/example_recon.png)
+
+---
+
+## 📝 Changelog
+
+- **2026-12-15** — *Geometry, Rebinning & Reconstruction Quality Update*
+  - Added conjugate-ray `180-MCI` helical rebinning with $\cos^2$ feathering (`--rebin_mode mci180`), configurable axial SSP `z`-filtering (`--z_filter_fwhm`), and automatic half-pitch boundary cropping to suppress turn-handover sinogram seams, detector-row clamping, and windmill artifacts on cavity-rich GE slices.
+  - Refined cylindrical/spherical detector reparameterization and vendor-aware sub-pixel central-channel (`DetectorCentralElement`) mapping for Siemens and GE projections, and switched multi-worker rebinning to shared-memory threading.
+  - Added GPU fan-to-parallel analytic 2D FBP (`--fbp_mode exact`) and short-range raised-cosine edge extrapolation (`--antitruncation_channels`) to reduce peripheral radial HU droop and FOV boundary truncation rings.
+  - Aligned `carterbox/torch-radon` operators to native physical millimeter units (fixing `voxel_size != 1.0` double scaling), introduced scale-invariant residual line-search steps for `CG` and precomputed weights for `SIRT / SART / ART`, and added `int16` HU overflow protection, `requirements.txt`, and automated unit tests (`tests/test_pipeline.py`).
+- **2026-03-18** — *Initial `Helix2Fan+` Release*
+  - Refactored and streamlined the original `faebstn96/helix2fan` workflow for `DICOM-CT-PD` raw projections.
+  - Accelerated DICOM loading and SSRB rebinning (~100x+ speedup) via minimal-tag I/O, buffer preallocation, geometry caching, and vectorized detector interpolation.
+  - Added signed $z$-direction handling for GE negative-$z$ helical scans in `LDCT-and-Projection-data`, GPU 2D fan-beam reconstruction (`FBP / CG / ART / SART / SIRT`) via `carterbox/torch-radon`, and NIfTI spatial metadata export.
 
 ---
 
@@ -116,9 +130,10 @@ For these scans, the source trajectory can move along the **negative z direction
 
 This repository therefore adds handling for:
 
-- signed rebinned z spacing
-- correct axial range mapping for negative-direction scans
-- the detector-row convention used by GE data in `LDCT-and-Projection-data`
+- signed rebinned z spacing and automatic cropping of incomplete half-pitch scan boundary margins
+- cylindrical/spherical detector intersection and vendor-aware sub-pixel central channel calibration (`DetectorCentralElement`)
+- **conjugate-ray cone-beam $180^\circ\text{MCI}$ rebinning with $\cos^2$ feathering** and configurable axial SSP `z`-filtering (`--rebin_mode mci180 --z_filter_fwhm auto`) to suppress turn-handover sinogram seams, detector row clamping, and cavity windmill artifacts on GE scans
+- **analytic GPU fan-to-parallel 2D FBP** (`--fbp_mode exact`) with short-range raised-cosine edge extrapolation (`--antitruncation_channels`) to reduce peripheral radial HU droop and FOV truncation rings
 
 As a result, this version is significantly more reliable on GE scans from `LDCT-and-Projection-data` that progress along negative z.
 
@@ -141,11 +156,16 @@ As a result, this version is significantly more reliable on GE scans from `LDCT-
 .
 ├── helical_to_fanbeam.py
 ├── recon_from_rebined_fanbeam_sino.py
-├── utils
-│   ├── helper.py
-│   ├── read_data.py
-│   └── rebinning_functions.py
-└── Noo_1999_Phys._Med._Biol._44_561.pdf
+├── requirements.txt
+├── REBINNING_PRINCIPLE.md
+├── tests
+│   └── test_pipeline.py
+└── utils
+    ├── helper.py
+    ├── iterative_reconstruction.py
+    ├── read_data.py
+    ├── rebinning_functions.py
+    └── recon_utils.py
 ```
 
 ---
@@ -192,10 +212,14 @@ Common arguments:
 | `--path_out` | Output directory |
 | `--scan_id` | Output filename prefix |
 | `--idx_proj_start` | First projection index |
-| `--idx_proj_stop` | Last projection index |
+| `--idx_proj_stop` | End projection index (exclusive; defaults to all projections) |
+| `--rebin_mode` | `mci180` (default, conjugate-ray feathered) or `ssrb360` |
+| `--z_filter_fwhm` | Axial SSP triangular filter width in mm (`auto`: 1.15 mm for non-FFS GE, 0.0 for z-FFS Siemens) |
+| `--z_spacing` | Rebinned slice spacing in mm (`1.0` default, or `native`) |
+| `--no_crop_valid_z` | Keep incomplete half-pitch boundary slices at scan start/end |
 | `--save_all` | Save intermediate results |
 | `--no_multiprocessing` | Disable threaded rebinning |
-| `--n_jobs` | Number of worker threads for rebinning |
+| `--n_jobs` | Number of worker threads for loading and rebinning |
 
 Main outputs:
 
@@ -226,7 +250,10 @@ Common arguments:
 | `--scan_id` | Output filename prefix |
 | `--image_size` | Reconstructed image size |
 | `--voxel_size` | Reconstruction voxel size in mm |
+| `--center_x` / `--center_y` | Reconstruction target center offset in mm |
 | `--method` | Reconstruction method: `fbp / cg / art / sart / sirt` |
+| `--fbp_mode` | `exact` (default, GPU fan-to-parallel analytic FBP) or `fanbeam_adjoint` |
+| `--antitruncation_channels` | Raised-cosine edge extrapolation width to suppress FOV truncation rings (`28` default, `0` off) |
 | `--num_iters` | Number of iterations for iterative methods |
 | `--relaxation` | Relaxation parameter for `ART / SART / SIRT` |
 | `--num_subsets` | Number of ordered subsets for `SART` |

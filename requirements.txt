@@ -1,0 +1,10 @@
+joblib>=1.2.0
+matplotlib>=3.5.0
+numpy>=1.22.0
+pydicom>=2.3.0
+SimpleITK>=2.2.0
+tifffile>=2022.8.8
+torch>=2.0.0
+tqdm>=4.64.0
+# Reconstruction requires CUDA build of carterbox/torch-radon:
+# https://github.com/carterbox/torch-radon

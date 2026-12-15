@@ -6,12 +6,16 @@ import torch
 
 
 def resolve_flip_u_setting(mode, metadata):
-    """根据厂商或显式参数决定是否翻转 detector-u。"""
-    manufacturer = str(metadata.get("manufacturer", "")).upper()
+    """根据厂商或显式参数决定是否在送入重建算子前翻转 detector-u。"""
     if mode == "true":
         return True
     if mode == "false":
         return False
+    if "resolved_detector_u_flip" in metadata:
+        return bool(metadata["resolved_detector_u_flip"])
+    if "resolved_detector_row_flip" in metadata:
+        return bool(metadata["resolved_detector_row_flip"])
+    manufacturer = str(metadata.get("manufacturer", "")).upper()
     return manufacturer.startswith("SIEMENS")
 
 
@@ -38,12 +42,8 @@ def require_projection_metadata(metadata):
 
 
 def get_signed_z_step(metadata):
-    """计算带方向符号的 z spacing。
-
-    这里的符号仅用于保持重建体在 z 轴上的排列方向与重排输出一致，
-    不等价于病人坐标系中的 superior/inferior 方向定义。
-    """
-    z_positions = np.asarray(metadata.get("z_positions", []), dtype=np.float32)
+    """计算带方向符号的 z spacing。"""
+    z_positions = np.asarray(metadata.get("z_positions", []), dtype=np.float64)
     if z_positions.size >= 2:
         z_direction = np.sign(z_positions[-1] - z_positions[0])
     else:
@@ -57,16 +57,11 @@ def get_signed_z_step(metadata):
     return float(metadata.get("dv_rebinned", 1.0)) * float(z_direction)
 
 
-def build_recon_geometry(voxel_size, metadata):
-    """为输出 NIfTI 构造一套自洽的算法坐标系。
-
-    由于 raw projection header 不能直接恢复 patient-space origin，
-    这里显式采用“零原点 + 正确 spacing/direction”的工程化约定。
-    这样做的目标是保证体素尺寸和轴向顺序正确，而不是伪造临床坐标。
-    """
+def build_recon_geometry(voxel_size, metadata, center=(0.0, 0.0)):
+    """为输出 NIfTI 构造一套自洽的算法物理坐标系。"""
     signed_z_step = get_signed_z_step(metadata)
     spacing = (float(voxel_size), float(voxel_size), abs(signed_z_step))
-    origin = (0.0, 0.0, 0.0)
+    origin = (float(center[0]), float(center[1]), float(metadata.get("z_start_rebinned", 0.0)))
     direction = (
         1.0,
         0.0,
@@ -89,15 +84,14 @@ def set_image_geometry(image, spacing, origin, direction):
 
 
 def format_float_for_tag(value):
-    """把浮点参数转成适合文件名的稳定字符串。"""
     return str(value).replace(".", "p")
 
 
-def build_recon_tag(method, fbp_filter, num_iters, relaxation, num_subsets, enforce_nonnegativity):
+def build_recon_tag(method, fbp_filter, num_iters, relaxation, num_subsets, enforce_nonnegativity, fbp_mode="exact"):
     """构造输出文件名使用的重建方法标签。"""
     method = str(method).lower()
     if method == "fbp":
-        return fbp_filter
+        return fbp_filter if str(fbp_mode).lower() == "exact" else f"{fbp_filter}_adjoint"
 
     parts = [method, f"iter{int(num_iters)}"]
     if method in {"art", "sart", "sirt"}:
@@ -110,13 +104,7 @@ def build_recon_tag(method, fbp_filter, num_iters, relaxation, num_subsets, enfo
 
 
 def save_preview_figure(path, projections, recon_hu, method):
-    """生成一张更适合展示的预览图。
-
-    图中同时展示：
-    1. 中间 z slice 对应的 fan-beam projection 预览
-    2. 中间重建层面的 HU 图像
-    3. 两者的 shape，便于快速核对输入输出张量布局
-    """
+    """生成包含中间层正弦图与重建 HU 切片的展示卡片预览图。"""
     path = Path(path)
     proj_mid = np.transpose(projections[:, :, projections.shape[2] // 2])
     recon_mid = recon_hu[recon_hu.shape[0] // 2]
@@ -128,7 +116,6 @@ def save_preview_figure(path, projections, recon_hu, method):
     text_color = "#5d6a6f"
     accent_color = "#9a6a4a"
 
-    # 采用浅暖色背景和卡片式布局，便于在 README 或实验记录中直接展示。
     fig = plt.figure(figsize=(11.5, 5.8), facecolor=bg_color)
     gs = fig.add_gridspec(1, 2, left=0.04, right=0.96, top=0.84, bottom=0.12, wspace=0.08)
     axes = [fig.add_subplot(gs[0, i]) for i in range(2)]

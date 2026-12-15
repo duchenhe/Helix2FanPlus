@@ -8,7 +8,9 @@ from tqdm import tqdm
 
 from utils.helper import load_tiff_stack_with_metadata, save_to_json, save_to_tiff_stack
 from utils.iterative_reconstruction import (
+    build_exact_fan_to_parallel_context,
     build_fanbeam_operator,
+    precompute_iterative_weights,
     prepare_sinogram_batch,
     reconstruct_batch,
 )
@@ -24,29 +26,42 @@ from utils.recon_utils import (
 
 
 def _reconstruct_volume(args, projections, metadata, flip_u_for_recon, device):
-    """按 batch 组织 slice，并调用统一的 fan-beam 重建后端。
-
-    这里的输入 `projections` 仍然保持项目内部的存储约定:
-    - 维度 0: angle
-    - 维度 1: detector
-    - 维度 2: slice
-
-    在送入 torch-radon 前，会在 `prepare_sinogram_batch` 中转换成
-    `[batch, angle, detector]` 的张量布局。
-    """
+    """按 batch 组织 slice 并调用统一 GPU 重建后端，几何与迭代归一化权重仅在循环外初始化一次。"""
     method = str(args.method).lower()
+    fbp_mode = str(getattr(args, "fbp_mode", "exact")).lower()
+    center = (float(getattr(args, "center_x", 0.0)), float(getattr(args, "center_y", 0.0)))
     batch_size = max(1, min(int(args.batch_size), projections.shape[2]))
+
     radon = build_fanbeam_operator(
         metadata,
         det_count=projections.shape[1],
         image_size=args.image_size,
         voxel_size=args.voxel_size,
         device=device,
+        center=center,
     )
 
-    # 逐 batch 重建的目的主要有两点：
-    # 1. 控制 GPU 显存占用
-    # 2. 避免完全逐 slice 循环带来的 Python 调度开销
+    fan_to_par_ctx = None
+    if method == "fbp" and fbp_mode == "exact":
+        fan_to_par_ctx = build_exact_fan_to_parallel_context(
+            metadata,
+            det_count=projections.shape[1],
+            image_size=args.image_size,
+            voxel_size=args.voxel_size,
+            device=device,
+            center=center,
+        )
+
+    precomputed_weights = precompute_iterative_weights(
+        radon=radon,
+        method=method,
+        num_angles=projections.shape[0],
+        image_size=args.image_size,
+        det_count=projections.shape[1],
+        num_subsets=args.num_subsets,
+        device=device,
+    )
+
     recon_batches = []
     batch_iterator = range(0, projections.shape[2], batch_size)
     desc = f"Reconstructing slices ({method})"
@@ -58,11 +73,9 @@ def _reconstruct_volume(args, projections, metadata, flip_u_for_recon, device):
             start_idx,
             stop_idx,
             flip_u_for_recon=flip_u_for_recon,
-            voxel_size=args.voxel_size,
             device=device,
         )
 
-        # 重建算子本身是线性的，不依赖 autograd；这里显式关闭梯度以减少额外开销。
         with torch.no_grad():
             recon_batch = reconstruct_batch(
                 radon=radon,
@@ -75,31 +88,43 @@ def _reconstruct_volume(args, projections, metadata, flip_u_for_recon, device):
                 num_subsets=args.num_subsets,
                 fbp_filter=args.fbp_filter,
                 enforce_nonnegativity=args.enforce_nonnegativity,
+                fbp_mode=fbp_mode,
+                fan_to_par_ctx=fan_to_par_ctx,
+                antitruncation_channels=getattr(args, "antitruncation_channels", 28),
+                precomputed_weights=precomputed_weights,
             )
 
         recon_batches.append(recon_batch.detach().cpu().numpy())
 
-    # 每个 batch 的输出形状都是 [batch, H, W]，最终沿 slice 维拼回完整体数据。
     return np.concatenate(recon_batches, axis=0).astype(np.float32, copy=False)
 
 
 def _convert_to_hu(recon, metadata):
-    """按 DICOM-CT-PD 的 water attenuation coefficient 把线衰减系数换算为 HU。
-
-    输出采用 int16，便于与常见 CT 体数据的 HU 存储习惯保持一致。
-    """
+    """按水线衰减系数换算为 HU，并做 `int16` 上下界钳位防止高密度金属溢出回绕。"""
     hu_factor = float(metadata.get("hu_factor", 0.0186))
-    recon_hu = np.rint(1000.0 * ((recon - hu_factor) / hu_factor)).astype(np.int16)
-    return recon_hu
+    hu_float = np.rint(1000.0 * ((recon - hu_factor) / hu_factor))
+    return np.clip(hu_float, -32768.0, 32767.0).astype(np.int16)
 
 
-def _save_reconstruction_outputs(path_out, scan_id, recon_tag, voxel_size, recon_hu, spacing, origin, direction):
-    """保存重建结果。
+def _save_reconstruction_outputs(
+    path_out,
+    scan_id,
+    recon_tag,
+    voxel_size,
+    recon_float,
+    recon_hu,
+    spacing,
+    origin,
+    direction,
+):
+    """同时写出浮点线衰减系数 NIfTI、HU NIfTI 与 HU TIFF（与 README 规范完全对齐）。"""
+    recon_float_image = sitk.GetImageFromArray(recon_float)
+    set_image_geometry(recon_float_image, spacing, origin, direction)
+    sitk.WriteImage(
+        recon_float_image,
+        str(path_out / f"{scan_id}_recon_{recon_tag}_{voxel_size}.nii.gz"),
+    )
 
-    当前主输出聚焦在 HU 结果：
-    - NIfTI: 用于三维查看和后续处理
-    - TIFF: 便于快速检查与跨工具读取
-    """
     recon_hu_image = sitk.GetImageFromArray(recon_hu)
     set_image_geometry(recon_hu_image, spacing, origin, direction)
     sitk.WriteImage(
@@ -111,11 +136,12 @@ def _save_reconstruction_outputs(path_out, scan_id, recon_tag, voxel_size, recon
 
 
 def _build_output_metadata(args, metadata, spacing, origin, direction, flip_u_for_recon, device):
-    """整理并扩展输出 metadata，便于结果追踪和复现实验配置。"""
     metadata_out = dict(metadata)
     metadata_out.update(
         {
             "recon_method": str(args.method).lower(),
+            "recon_fbp_mode": str(getattr(args, "fbp_mode", "exact")).lower(),
+            "recon_antitruncation_channels": int(getattr(args, "antitruncation_channels", 28)),
             "recon_num_iters": int(args.num_iters),
             "recon_relaxation": float(args.relaxation),
             "recon_num_subsets": int(args.num_subsets),
@@ -123,10 +149,11 @@ def _build_output_metadata(args, metadata, spacing, origin, direction, flip_u_fo
             "recon_enforce_nonnegativity": bool(args.enforce_nonnegativity),
             "recon_image_size": int(args.image_size),
             "recon_voxel_size": float(args.voxel_size),
+            "recon_center_mm": [float(getattr(args, "center_x", 0.0)), float(getattr(args, "center_y", 0.0))],
             "recon_spacing": list(spacing),
             "recon_origin": list(origin),
             "recon_direction": list(direction),
-            "recon_coordinate_system": "algorithmic volume with zero origin, not patient DICOM coordinates",
+            "recon_coordinate_system": "algorithmic physical mm coordinates around gantry isocenter",
             "flip_u_for_recon_resolved": bool(flip_u_for_recon),
             "device": device,
             "fbp_filter": args.fbp_filter,
@@ -136,22 +163,13 @@ def _build_output_metadata(args, metadata, spacing, origin, direction, flip_u_fo
 
 
 def run_reco(args):
-    """重建脚本主入口。
-
-    整体流程如下：
-    1. 读取 fan-beam 投影与附带 metadata
-    2. 解析重建方向、设备与输出标签
-    3. 调用 fan-beam 重建核心算法
-    4. 转换为 HU，并写出带几何信息的结果文件
-    """
+    """重建脚本主入口。"""
     path_out = Path(args.path_out)
     path_out.mkdir(parents=True, exist_ok=True)
 
-    # 读取 helical_to_fanbeam.py 输出的 fan-beam TIFF 及其几何 metadata。
     projections, metadata = load_tiff_stack_with_metadata(Path(args.path_proj))
     require_projection_metadata(metadata)
 
-    # detector-u 的方向约定与厂商有关，因此保留单独的解析步骤。
     flip_u_for_recon = resolve_flip_u_setting(args.flip_u_for_recon, metadata)
     device = resolve_device(args.device)
     recon_tag = build_recon_tag(
@@ -161,20 +179,21 @@ def run_reco(args):
         relaxation=args.relaxation,
         num_subsets=args.num_subsets,
         enforce_nonnegativity=args.enforce_nonnegativity,
+        fbp_mode=getattr(args, "fbp_mode", "exact"),
     )
 
-    # 调用统一重建入口，具体方法由 `--method` 参数控制。
     recon = _reconstruct_volume(args, projections, metadata, flip_u_for_recon, device)
     recon_hu = _convert_to_hu(recon, metadata)
 
-    # 为输出 NIfTI 附加一套自洽的算法坐标系几何信息。
-    spacing, origin, direction = build_recon_geometry(args.voxel_size, metadata)
+    center = (float(getattr(args, "center_x", 0.0)), float(getattr(args, "center_y", 0.0)))
+    spacing, origin, direction = build_recon_geometry(args.voxel_size, metadata, center=center)
 
     _save_reconstruction_outputs(
         path_out=path_out,
         scan_id=args.scan_id,
         recon_tag=recon_tag,
         voxel_size=args.voxel_size,
+        recon_float=recon,
         recon_hu=recon_hu,
         spacing=spacing,
         origin=origin,
@@ -183,8 +202,6 @@ def run_reco(args):
 
     metadata_out = _build_output_metadata(args, metadata, spacing, origin, direction, flip_u_for_recon, device)
     save_to_json(metadata_out, path_out / f"{args.scan_id}_metadata.json")
-
-    # 同时生成一张适合快速浏览的预览图，用于展示中间投影与重建结果。
     save_preview_figure(path_out / "example_recon.png", projections, recon_hu, args.method)
 
     print(f"Reconstruction saved to {path_out}.")
@@ -194,10 +211,12 @@ def run_reco(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--path_proj", type=str, required=True, help="Local path of fan beam projection data.")
-    parser.add_argument("--path_out", type=str, default="out", help="Output path of rebinned data.")
+    parser.add_argument("--path_out", type=str, default="out", help="Output path of reconstructed data.")
     parser.add_argument("--scan_id", type=str, default="L067", help="Custom scan ID.")
     parser.add_argument("--image_size", type=int, default=512, help="Size of reconstructed image.")
     parser.add_argument("--voxel_size", type=float, default=1.0, help="In-slice voxel size [mm].")
+    parser.add_argument("--center_x", type=float, default=0.0, help="Reconstruction target center X offset [mm].")
+    parser.add_argument("--center_y", type=float, default=0.0, help="Reconstruction target center Y offset [mm].")
     parser.add_argument(
         "--method",
         type=str,
@@ -206,23 +225,21 @@ if __name__ == "__main__":
         help="Reconstruction algorithm.",
     )
     parser.add_argument(
-        "--num_iters",
-        type=int,
-        default=20,
-        help="Number of iterations for iterative methods.",
+        "--fbp_mode",
+        type=str,
+        default="exact",
+        choices=["exact", "fanbeam_adjoint"],
+        help="FBP backprojection mode: 'exact' (GPU fan-to-parallel analytic FBP) or 'fanbeam_adjoint'.",
     )
     parser.add_argument(
-        "--relaxation",
-        type=float,
-        default=1.0,
-        help="Relaxation parameter used by ART/SART/SIRT.",
-    )
-    parser.add_argument(
-        "--num_subsets",
+        "--antitruncation_channels",
         type=int,
-        default=8,
-        help="Number of ordered subsets used by SART.",
+        default=28,
+        help="Short-range raised-cosine edge extrapolation width [channels] to suppress FOV truncation rings (0=off).",
     )
+    parser.add_argument("--num_iters", type=int, default=20, help="Number of iterations for iterative methods.")
+    parser.add_argument("--relaxation", type=float, default=1.0, help="Relaxation parameter used by ART/SART/SIRT.")
+    parser.add_argument("--num_subsets", type=int, default=8, help="Number of ordered subsets used by SART.")
     parser.add_argument(
         "--batch_size",
         type=int,
@@ -239,12 +256,12 @@ if __name__ == "__main__":
         type=str,
         choices=["auto", "true", "false"],
         default="auto",
-        help="Whether to flip detector-u before fan-beam reconstruction.",
+        help="Whether to flip detector-u before reconstruction.",
     )
     parser.add_argument(
         "--fbp_filter",
         type=str,
-        default="ram-lak",
+        default="hann",
         choices=["ram-lak", "ramp", "shepp-logan", "cosine", "hamming", "hann"],
         help="Filter used for FBP.",
     )

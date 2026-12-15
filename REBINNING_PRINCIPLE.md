@@ -122,41 +122,27 @@ v_j = \left(j - \frac{n_v}{2} + 0.5\right)\, d_v
 
 ### 4.3 从 flat detector 点反推到 curved detector
 
-对虚拟 flat detector 上一点 \((u, v)\)，当前实现构造一条从 source 指向该点的射线，然后求这条射线与 curved detector 的等效交点。
-
-代码中对应的关键量是：
+对虚拟 flat detector 上一点 \((u, v)\)，当前实现根据 `DetectorShape`（默认第三代 MDCT 标准柱面 `CYLINDRICAL`）构造从 source 指向该点的射线，并求其与柱面探测器 \(X^2 + Y^2 = D^2\) 的精确交点：
 
 \[
-\rho = \sqrt{u^2 + D^2 + v^2}
+\rho_{xy} = \sqrt{u^2 + D^2}
 \]
 
 \[
-\phi_{\text{curved}} = \arcsin\left(\frac{u}{\rho}\right)
+\phi_{\text{curved}} = \arctan2(u, D)
 \]
 
 \[
-v_{\text{curved}} = \frac{v}{\rho} D
+v_{\text{curved}} = \frac{v}{\rho_{xy}} D
 \]
 
-其中：
+（若 `DetectorShape = SPHERICAL`，则退化为三维球半径 \(\rho = \sqrt{u^2 + D^2 + v^2}\)。）
 
-- \(\phi_{\text{curved}}\) 表示在曲面探测器上的弧角位置
-- \(v_{\text{curved}}\) 表示轴向位置
-
-然后将它们映射到离散 detector 索引：
+随后结合厂商横向通道翻转状态，将 `(7031,1033)` `DetectorCentralElement` 精确转换为 0-based 中心索引 \((c_{u,0}, c_{v,0})\)（翻转横向通道的 Siemens 为 \(n_u - c_u\)，未翻转的 GE 为 \((n_u - 1) - c_u\)，轴向均为 \(c_v - 1\)）：
 
 \[
-\text{col} = \frac{\phi_{\text{curved}}}{\Delta \phi} + \left(n_u - c_u\right)
+\text{col} = \frac{\phi_{\text{curved}}}{\Delta \phi} + c_{u,0}, \qquad \text{row} = \frac{v_{\text{curved}}}{d_v} + c_{v,0}
 \]
-
-\[
-\text{row} = \frac{v_{\text{curved}}}{d_v} + \left(n_v - c_v\right)
-\]
-
-其中：
-
-- \((c_u, c_v)\) 来自 `det_central_element`
-- \(\Delta \phi = 2 \arctan\left(\frac{d_u}{2D}\right)\)
 
 最后，使用双线性插值从原始曲面投影取样，得到 flat detector 上对应像素值。
 
@@ -353,10 +339,10 @@ upper_lim = z_source + 0.5 * abs(pitch)
 
 主要差异包括：
 
-### 9.1 论文中讨论了 short-scan + Parker weighting
+### 9.1 共轭射线锥束 `180-MCI` 平滑羽化与轴向 SSP `z`-filtering
 
-`@article{Frédéric Noo_1999}` 对 short-scan 的归一化权重给出了系统描述。  
-当前项目为了和下游 fan-beam 重建器更直接对接，采用的是更直观的 full-scan stack 输出，并没有在 rebin 阶段显式实现 Parker 权重。
+`@article{Frédéric Noo_1999}` 原始推导基于短扫描（\(\pi + 2\gamma_m\)）+ Parker 加权；若直接采用无加权的全扫描 \(2\pi\) 硬窗口（\([-|P|/2, +|P|/2]\)），在较大螺距（如 GE `0.984:1` 或 `1.375:1`）下容易出现探测器行越界钳位与换圈方位角跳变接缝，进而在多空洞切片中诱发风车状伪影。  
+因此本项目默认提供 **共轭射线锥束 `180-MCI`（`--rebin_mode mci180`）**：在保持标准 \(2\pi\) 输出正弦图网格不变的前提下，联合同向射线 \((\phi, u)\) 与对向共轭射线 \((\phi + \pi \mp 2\gamma(u), -u)\)，将有效轴向采样间隔减半，并以一阶连续的 \(\cos^2\) 权重融合上下邻近候选射线，同时对无轴向飞焦点（$z$-FFS）的扫描支持三角核轴向抗混叠滤波（`--z_filter_fwhm`），从而有效抑制换圈跳变与风车状伪影。
 
 ### 9.2 当前实现先做了 curved → flat
 
@@ -562,8 +548,6 @@ upper_lim = z_source + 0.5 * abs(pitch)
   url     = {https://doi.org/10.1088/0031-9155/44/2/019},
 }
 ```
-
-2. 本仓库附带论文 PDF：`Noo_1999_Phys._Med._Biol._44_561.pdf`
 
 ---
 

@@ -8,8 +8,8 @@
 
 `Helix2Fan+` 本质上是对原始仓库 [faebstn96/helix2fan](https://github.com/faebstn96/helix2fan) 的继承、清理与工程化增强版本。在核心方法和功能目标上，它与原始仓库保持一致，仍然围绕 **single-slice rebinning** 这条主线展开；本仓库的主要工作聚焦于：
 
-- **提升对真实数据的兼容性**（特别是 GE 负向 z 扫描数据）
-- **大幅优化重排速度（≈100倍）**，以更好地适应实际研究和开发中的需求。
+- **提升对真实临床数据的兼容性与重建质量**（特别是 GE 负向 z 扫描、亚像素旋转中心校准、共轭射线 `180-MCI` 平滑羽化与轴向抗混叠 `z`-filtering 以有效抑制空洞切片风车状伪影，以及扇束转平行束 2D 解析 FBP 与边缘抗截断滤波）
+- **大幅优化读取与重排速度（≈100倍+）并降低峰值内存**，以更好地适应实际研究和开发中的需求。
 
 它适合这样的工作流：
 
@@ -20,6 +20,20 @@
 _如果你在开发 CT 重建算法，希望在真实采集的 sinogram 数据上进行实验验证，但是又苦于缺少资源，那么希望这个项目能够帮助到你。_
 
 ![Helix2Fan+ reconstruction preview](Figures/example_recon.png)
+
+---
+
+## 📝 更新日志
+
+- **2026-12-15** — *几何校准、重排抗伪影与重建精度更新*
+  - 新增共轭射线 `180-MCI` 螺旋重排与 $\cos^2$ 平滑羽化（`--rebin_mode mci180`）、可配置轴向三角 SSP 滤波（`--z_filter_fwhm`）及首尾半螺距不完整区间自动裁剪，有效抑制全扫描换圈处的正弦图跳变接缝、探测器行越界钳位以及 GE 多空洞切片中的风车状伪影。
+  - 修正柱面/球面探测器射线求交与厂商相关的亚像素探测器中心（`DetectorCentralElement`）索引映射，并将并行重排后端调整为共享内存线程模式以降低峰值内存开销。
+  - 重建端新增 GPU 扇束转平行束 2D 解析 FBP（`--fbp_mode exact`）与短程余弦边缘外推（`--antitruncation_channels`），改善外周径向 HU 跌落并抑制超视野（FOV）截断亮环。
+  - 统一 `carterbox/torch-radon` 物理毫米尺度参数（修复 `voxel_size != 1.0` 下的双重缩放），改进 `CG` 尺度无关残差线搜索步长与 `SIRT / SART / ART` 归一化权重预计算，补充 `int16` HU 饱和防溢出、`requirements.txt` 与自动化单元测试（`tests/test_pipeline.py`）。
+- **2026-03-18** — *`Helix2Fan+` 初始版本*
+  - 基于 `faebstn96/helix2fan` 完成项目结构清理与工程化重构，面向 `DICOM-CT-PD` 原始螺旋投影数据打通重排与逐层重建管线。
+  - 通过最小化 DICOM tag 读取、数组预分配、几何缓存与向量化插值，将端到端读取与 SSRB 重排耗时缩短约两个数量级（≈100倍+）。
+  - 增加对 `LDCT-and-Projection-data` 中 GE 负向 $z$ 螺旋扫描的方向兼容，集成基于 `carterbox/torch-radon` 的 GPU 2D 扇束重建（`FBP / CG / ART / SART / SIRT`）及 NIfTI 空间几何信息写出。
 
 ---
 
@@ -113,9 +127,10 @@ python recon_from_rebined_fanbeam_sino.py \
 
 为此，当前实现补上了对以下问题的处理：
 
-- 保留有符号的 rebinned z spacing
-- 修正负向扫描时的 axial 区间映射
-- 调整 `LDCT-and-Projection-data` 中 GE 数据的 detector-row 方向解释
+- 保留有符号的 rebinned z spacing，并自动裁剪首尾缺少完整角度覆盖的半螺距边缘区间
+- 修正柱面探测器几何求交与 `LDCT-and-Projection-data` 中 Siemens / GE 的横向通道（`u`）翻转及亚像素中心（`DetectorCentralElement`）解释
+- 默认采用 **共轭射线锥束 $180^\circ\text{MCI}$ + $\cos^2$ 平滑羽化** 与自适应轴向 SSP `z`-filtering，有效抑制全扫描换圈跳变接缝、探测器行越界钳位与空洞切片风车状伪影
+- 重建阶段默认采用 **GPU 扇束转平行束 2D 解析 FBP（`--fbp_mode exact`）+ 短程余弦抗截断外推（`--antitruncation_channels`）**，改善外周径向 HU 跌落并抑制大体型视野截断亮环
 
 因此，这个版本现在可以更稳定地支持 `LDCT-and-Projection-data` 中 GE 设备采集、并沿负 z 方向推进的扫描数据。
 
@@ -138,11 +153,16 @@ python recon_from_rebined_fanbeam_sino.py \
 .
 ├── helical_to_fanbeam.py
 ├── recon_from_rebined_fanbeam_sino.py
-├── utils
-│   ├── helper.py
-│   ├── read_data.py
-│   └── rebinning_functions.py
-└── Noo_1999_Phys._Med._Biol._44_561.pdf
+├── requirements.txt
+├── REBINNING_PRINCIPLE.md
+├── tests
+│   └── test_pipeline.py
+└── utils
+    ├── helper.py
+    ├── iterative_reconstruction.py
+    ├── read_data.py
+    ├── rebinning_functions.py
+    └── recon_utils.py
 ```
 
 ---
@@ -189,10 +209,14 @@ python recon_from_rebined_fanbeam_sino.py \
 | `--path_out` | 输出目录 |
 | `--scan_id` | 输出文件前缀 |
 | `--idx_proj_start` | 起始投影索引 |
-| `--idx_proj_stop` | 结束投影索引 |
+| `--idx_proj_stop` | 结束投影索引（不含，默认读取至末尾） |
+| `--rebin_mode` | `mci180`（默认，共轭射线平滑羽化）或 `ssrb360`（传统全扫描单层重排） |
+| `--z_filter_fwhm` | 轴向三角 SSP 抗混叠滤波宽度 mm（`auto`：无 z-FFS 的 GE 默认 `1.15`，带 z-FFS 的 Siemens 默认 `0.0`） |
+| `--z_spacing` | 重排输出层间距 mm（默认 `1.0`，或 `native`） |
+| `--no_crop_valid_z` | 保留扫描首尾半螺距未完整覆盖的边缘切片 |
 | `--save_all` | 保存中间结果 |
 | `--no_multiprocessing` | 关闭重排阶段线程并行 |
-| `--n_jobs` | 重排阶段线程数 |
+| `--n_jobs` | 读取与重排阶段线程数 |
 
 主要输出：
 
@@ -223,7 +247,10 @@ python recon_from_rebined_fanbeam_sino.py \
 | `--scan_id` | 输出文件前缀 |
 | `--image_size` | 重建图像边长 |
 | `--voxel_size` | 重建体素尺寸，单位 mm |
+| `--center_x` / `--center_y` | 重建视野中心物理偏移，单位 mm |
 | `--method` | 重建算法，可选 `fbp / cg / art / sart / sirt` |
+| `--fbp_mode` | `exact`（默认，GPU 扇束转平行束精确解析 FBP）或 `fanbeam_adjoint` |
+| `--antitruncation_channels` | 抑制视野截断亮环的余弦边缘外推通道数（默认 `28`，设 `0` 关闭） |
 | `--num_iters` | 迭代法的迭代次数 |
 | `--relaxation` | `ART / SART / SIRT` 的松弛参数 |
 | `--num_subsets` | `SART` 的 ordered subsets 数量 |

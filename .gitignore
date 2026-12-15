@@ -1,6 +1,10 @@
 .idea/
+.pytest_cache/
+out/*
 !out/.gitkeep
 __pycache__/
 *.log
 *.tif
 *.npy
+*.npz
+*.nii.gz
