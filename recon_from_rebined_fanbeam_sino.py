@@ -217,7 +217,12 @@ def run_reco(args):
     recon_hu = _convert_to_hu(recon, metadata)
 
     center = (float(getattr(args, "center_x", 0.0)), float(getattr(args, "center_y", 0.0)))
-    spacing, origin, direction = build_recon_geometry(args.voxel_size, metadata, center=center)
+    spacing, origin, direction = build_recon_geometry(
+        args.voxel_size,
+        metadata,
+        center=center,
+        image_size=args.image_size,
+    )
 
     _save_reconstruction_outputs(
         path_out=path_out,

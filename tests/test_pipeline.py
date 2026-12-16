@@ -217,10 +217,47 @@ def test_tiff_metadata_memmap_roundtrip():
         assert p2.is_file()
 
 
+def test_recon_geometry_isocenter_origin_and_lps_z():
+    import SimpleITK as sitk
+    from utils.recon_utils import build_recon_geometry, set_image_geometry
+
+    # Siemens FFS case (e.g., C030: 512x512, voxel_size=0.9765625, gantry z +21 -> +377)
+    meta_siemens = {
+        "manufacturer": "SIEMENS",
+        "patient_position": "FFS",
+        "z_positions": [21.08, 377.74],
+        "dv_rebinned": 1.0,
+        "z_start_rebinned": 38.2987,
+    }
+    sp_s, org_s, dir_s = build_recon_geometry(0.9765625, meta_siemens, center=(0.0, 0.0), image_size=512)
+    assert np.isclose(org_s[0], -249.51171875) and np.isclose(org_s[1], -249.51171875)
+    assert np.isclose(org_s[2], -38.2987) and dir_s[8] == -1.0
+
+    # Verify image center ((512-1)/2, (512-1)/2) maps strictly to gantry isocenter (0.0, 0.0) in ITK world space
+    img = sitk.Image(512, 512, 10, sitk.sitkInt16)
+    set_image_geometry(img, sp_s, org_s, dir_s)
+    pt_center = img.TransformContinuousIndexToPhysicalPoint((255.5, 255.5, 0.0))
+    assert np.allclose(pt_center, (0.0, 0.0, -38.2987))
+
+    # GE FFS case (e.g., C009: already in LPS Z)
+    meta_ge = {
+        "manufacturer": "GE",
+        "patient_position": "FFS",
+        "z_positions": [2.03, -324.34],
+        "dv_rebinned": 1.0,
+        "z_start_rebinned": -17.702,
+    }
+    sp_g, org_g, dir_g = build_recon_geometry(0.775391, meta_ge, center=(-2.5, -24.5), image_size=512)
+    assert np.isclose(org_g[0], -2.5 - 255.5 * 0.775391)
+    assert np.isclose(org_g[1], -24.5 - 255.5 * 0.775391)
+    assert np.isclose(org_g[2], -17.702) and dir_g[8] == -1.0
+
+
 if __name__ == "__main__":
     test_vendor_detector_center_mapping()
     test_mci180_eliminates_sinogram_seam_and_clamping()
     test_hu_overflow_protection()
     test_tiff_metadata_memmap_roundtrip()
+    test_recon_geometry_isocenter_origin_and_lps_z()
     test_gpu_voxel_size_invariance_and_exact_fbp()
     print("ALL TESTS PASSED SUCCESSFULLY!")

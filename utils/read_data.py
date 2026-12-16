@@ -11,6 +11,7 @@ import tqdm
 # 第一帧需要完整几何标签；后续帧仅需像素及逐视角变化的角度/轴向位置/飞焦点偏移，无需驻留整份 Dataset。
 FIRST_HEADER_TAGS = [
     "Manufacturer",
+    "PatientPosition",
     "Rows",
     "Columns",
     "BitsAllocated",
@@ -157,6 +158,7 @@ def read_projections(folder, indices, detector_u_flip="auto", n_jobs=8):
 
     first_header = pydicom.dcmread(file_paths[0], stop_before_pixels=True, specific_tags=FIRST_HEADER_TAGS)
     manufacturer = getattr(first_header, "Manufacturer", "")
+    patient_position = str(getattr(first_header, "PatientPosition", "") or "").strip().upper()
     flip_u = _resolve_vendor_flag(detector_u_flip, manufacturer, _needs_detector_u_flip)
 
     n_files = len(file_paths)
@@ -239,6 +241,7 @@ def _build_geometry(first_header, frame_vectors, indices, resolved_detector_u_fl
     pitch = float((z_positions[-1] - z_positions[0]) / num_turns)
 
     manufacturer = getattr(first_header, "Manufacturer", "")
+    patient_position = str(getattr(first_header, "PatientPosition", "") or "").strip().upper()
     nu = int(first_header.Rows)
     nv = int(first_header.Columns)
     du = float(unpack_tag(first_header, 0x70291002))
@@ -282,6 +285,7 @@ def _build_geometry(first_header, frame_vectors, indices, resolved_detector_u_fl
         "dsd": dsd,
         "ddo": ddo,
         "manufacturer": manufacturer,
+        "patient_position": patient_position,
         "resolved_detector_u_flip": resolved_detector_u_flip,
         # 保留旧字段名以完全兼容已有下游脚本与历史 metadata。
         "resolved_detector_row_flip": resolved_detector_u_flip,

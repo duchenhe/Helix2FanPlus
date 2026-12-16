@@ -57,11 +57,42 @@ def get_signed_z_step(metadata):
     return float(metadata.get("dv_rebinned", 1.0)) * float(z_direction)
 
 
-def build_recon_geometry(voxel_size, metadata, center=(0.0, 0.0)):
-    """为输出 NIfTI 构造一套自洽的算法物理坐标系。"""
+def _resolve_lps_z_sign(metadata):
+    """将厂商私有轴向床位 `(7031,1002)` 对齐至 DICOM Patient LPS `+Z`（头侧 Superior 为正）。
+
+    经 `LDCT-and-Projection-data` 全量 GE / Siemens 样本与官方控制台重建 `ImagePositionPatient[2]` 交叉核验：
+    - GE 在导出 `DICOM-CT-PD` 时已将 `(7031,1002)` 转换为患者 LPS `Z` 坐标；
+    - Siemens 导出的是机架进床物理坐标 `+z_gantry`，因此在足先进体位（`PatientPosition` 以 `'F'` 开头，如 `FFS`）下，
+      患者 LPS `Z = -z_gantry`。
+    """
+    manufacturer = str(metadata.get("manufacturer", "") or "").strip().upper()
+    patient_position = str(metadata.get("patient_position", "") or "").strip().upper()
+    if manufacturer.startswith("SIEMENS") and patient_position.startswith("F"):
+        return -1.0
+    return 1.0
+
+
+def build_recon_geometry(voxel_size, metadata, center=(0.0, 0.0), image_size=None):
+    """构造以机架旋转等中心为 `(0, 0)` 原点、符合 ITK/DICOM LPS 角点约定的物理空间几何头。"""
+    if image_size is None:
+        image_size = int(metadata.get("recon_image_size", 512))
+    if isinstance(image_size, (tuple, list)):
+        ny, nx = int(image_size[0]), int(image_size[1])
+    else:
+        ny = nx = int(image_size)
+
+    sx = float(voxel_size)
+    sy = float(voxel_size)
     signed_z_step = get_signed_z_step(metadata)
-    spacing = (float(voxel_size), float(voxel_size), abs(signed_z_step))
-    origin = (float(center[0]), float(center[1]), float(metadata.get("z_start_rebinned", 0.0)))
+    z_lps_sign = _resolve_lps_z_sign(metadata)
+    effective_z_step = z_lps_sign * signed_z_step
+
+    spacing = (sx, sy, abs(effective_z_step))
+    origin = (
+        float(center[0]) - 0.5 * max(0, nx - 1) * sx,
+        float(center[1]) - 0.5 * max(0, ny - 1) * sy,
+        z_lps_sign * float(metadata.get("z_start_rebinned", 0.0)),
+    )
     direction = (
         1.0,
         0.0,
@@ -71,7 +102,7 @@ def build_recon_geometry(voxel_size, metadata, center=(0.0, 0.0)):
         0.0,
         0.0,
         0.0,
-        1.0 if signed_z_step >= 0 else -1.0,
+        1.0 if effective_z_step >= 0 else -1.0,
     )
     return spacing, origin, direction
 
