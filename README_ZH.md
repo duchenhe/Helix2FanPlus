@@ -2,7 +2,7 @@
 
 > **Fast & Enhanced** 面向 `DICOM-CT-PD` 原始投影的螺旋锥束 → 平面探测器 2D 扇束重排与重建工具
 
-[English Version](README.md) · [Rebin 原理详解](REBINNING_PRINCIPLE.md)
+[English Version](README.md) · [Rebin 原理详解](REBINNING_PRINCIPLE.md) · [开源许可: Apache-2.0](LICENSE.md)
 
 `Helix2Fan+` 用于将符合 [DICOM-CT-PD](https://doi.org/10.1118/1.4935406) 格式的 **螺旋锥束原始投影（Helical Cone-Beam Projections）** 重排为 **平面探测器 2D 扇束正弦图（Flat-Detector 2D Fan-Beam Sinograms）**，并提供基于 GPU 的逐层 2D 重建管线（`FBP`、`CG`、`ART`、`SART`、`SIRT`）。本项目是对 [`faebstn96/helix2fan`](https://github.com/faebstn96/helix2fan) 的清理与工程化增强版本，核心聚焦于三点：
 
@@ -120,6 +120,9 @@ python recon_from_rebined_fanbeam_sino.py \
 ├── recon_from_rebined_fanbeam_sino.py # 阶段 2：GPU 2D FBP / 迭代重建与定标 NIfTI/HU 导出
 ├── requirements.txt                   # Python 依赖清单
 ├── REBINNING_PRINCIPLE.md             # 扫描几何与重排公式推导详解
+├── LICENSE.md                         # Apache License 2.0 许可证全文
+├── NOTICE                             # 上游版权归属与本项目修改说明
+├── CITATION.cff                       # GitHub 学术引用元数据配置
 ├── tests/
 │   └── test_pipeline.py               # 几何中心映射、重排接缝抑制、I/O 与 GPU 物理尺度不变性单元测试
 └── utils/
@@ -154,9 +157,18 @@ python tests/test_pipeline.py
 
 本项目的问题设定与基础流程源于 [`faebstn96/helix2fan`](https://github.com/faebstn96/helix2fan)（Wagner et al., [*ISBI 2023*](https://doi.org/10.1109/ISBI53787.2023.10230511)），跨厂商兼容性开发与定量验证依托于公开临床投影数据集 [`LDCT-and-Projection-data`](https://doi.org/10.1002/mp.14594)（Moen et al., *Medical Physics*, 2021）。
 
-本仓库所实现的锥束单层重排、多排螺旋共轭射线插值、轴向 `z`-filtering 及视野截断外推校正主要参考以下经典文献：
+上游基础框架与本仓库实现的锥束单层重排、多排螺旋共轭射线插值、轴向 `z`-filtering 及视野截断外推校正主要参考以下文献：
 
 ```bibtex
+@inproceedings{wagner2023dual,
+  author    = {Wagner, Fabian and Thies, Mareike and Pfaff, Laura and Aust, Oliver and Pechmann, Sabrina and Maul, Noah and Rohleder, Maximilian and Gu, Mingxuan and Utz, Jonas and Denzinger, Felix and Maier, Andreas},
+  title     = {On the Benefit of Dual-domain Denoising in a Self-Supervised Low-dose {CT} Setting},
+  booktitle = {2023 IEEE 20th International Symposium on Biomedical Imaging (ISBI)},
+  year      = {2023},
+  pages     = {1--5},
+  doi       = {10.1109/ISBI53787.2023.10230511}
+}
+
 @article{noo1999single,
   author  = {Noo, Fr{\'e}d{\'e}ric and Defrise, Michel and Clackdoyle, Rolf},
   title   = {Single-slice rebinning method for helical cone-beam {CT}},
@@ -201,3 +213,11 @@ python tests/test_pipeline.py
   doi     = {10.1118/1.598855}
 }
 ```
+
+---
+
+## 📄 开源许可
+
+本仓库代码遵循 **Apache License 2.0** 开源许可证分发——许可证全文见 [LICENSE.md](LICENSE.md)，上游项目归属（`faebstn96/helix2fan`）及 `Helix2Fan+` 的重构与新增模块说明详见 [NOTICE](NOTICE)。
+
+本仓库不包含任何患者临床数据；使用 `LDCT-and-Projection-data` 开展实验时，请遵守 [TCIA 数据集使用条款](https://doi.org/10.7937/9NPB-2637) 并按规定引用原数据集文献。

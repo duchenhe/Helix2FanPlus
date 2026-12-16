@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Chenhe Du. Modified and refactored from faebstn96/helix2fan (Apache-2.0);
+# see NOTICE and LICENSE.md for attribution and license details.
+
 import argparse
 from pathlib import Path
 

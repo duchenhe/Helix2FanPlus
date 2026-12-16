@@ -1,0 +1,47 @@
+cff-version: 1.2.0
+title: "Helix2Fan+: Fast Helical-to-Fan-Beam CT Projection Rebinning and 2D Reconstruction for DICOM-CT-PD"
+message: "If you use Helix2Fan+ in academic research, please cite this repository and the upstream helix2fan publication."
+type: software
+authors:
+  - family-names: Du
+    given-names: Chenhe
+repository-code: "https://github.com/duchenhe/Helix2FanPlus"
+license: Apache-2.0
+keywords:
+  - computed-tomography
+  - helical-ct
+  - fan-beam
+  - rebinning
+  - dicom-ct-pd
+  - image-reconstruction
+references:
+  - type: conference-paper
+    title: "On the Benefit of Dual-domain Denoising in a Self-Supervised Low-dose CT Setting"
+    authors:
+      - family-names: Wagner
+        given-names: Fabian
+      - family-names: Thies
+        given-names: Mareike
+      - family-names: Pfaff
+        given-names: Laura
+      - family-names: Maier
+        given-names: Andreas
+    collection-title: "2023 IEEE 20th International Symposium on Biomedical Imaging (ISBI)"
+    year: 2023
+    doi: "10.1109/ISBI53787.2023.10230511"
+  - type: article
+    title: "Single-slice rebinning method for helical cone-beam CT"
+    authors:
+      - family-names: Noo
+        given-names: "Frédéric"
+      - family-names: Defrise
+        given-names: Michel
+      - family-names: Clackdoyle
+        given-names: Rolf
+    journal: "Physics in Medicine & Biology"
+    year: 1999
+    volume: 44
+    issue: 2
+    start: 561
+    end: 570
+    doi: "10.1088/0031-9155/44/2/019"

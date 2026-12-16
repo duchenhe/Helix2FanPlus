@@ -1,0 +1,38 @@
+Helix2Fan+
+Copyright 2026 Chenhe Du
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE.md).
+
+================================================================================
+Upstream Attribution
+================================================================================
+
+This project is derived from and builds upon "helix2fan":
+  Repository: https://github.com/faebstn96/helix2fan
+  Authors:    Fabian Wagner and contributors (Pattern Recognition Lab,
+              Friedrich-Alexander-Universitaet Erlangen-Nuernberg, FAU)
+  Reference:  F. Wagner et al., "On the Benefit of Dual-domain Denoising in a
+              Self-Supervised Low-dose CT Setting," IEEE ISBI 2023,
+              https://doi.org/10.1109/ISBI53787.2023.10230511
+  License:    Apache License, Version 2.0
+
+================================================================================
+Summary of Modifications and Additions in Helix2Fan+
+================================================================================
+
+1. Modified and refactored modules derived from upstream helix2fan:
+   - helical_to_fanbeam.py (refactored from main.py)
+   - recon_from_rebined_fanbeam_sino.py (refactored from reco_example_fan_beam.py)
+   - utils/read_data.py (minimal-tag streaming DICOM-CT-PD loader, float64 geometry,
+     flying focal spot parsing, signed axial progression, and valid-z cropping)
+   - utils/rebinning_functions.py (cylindrical/spherical ray-detector intersection,
+     vendor-aware 0-based DetectorCentralElement calibration, conjugate-ray 180-MCI
+     cos^2 feathering, and fused L2-cached axial SSP z-filtering)
+   - utils/helper.py (contiguous 3D TIFF metadata storage and zero-copy memmap I/O)
+
+2. Newly authored modules, documentation, and test suites:
+   - utils/iterative_reconstruction.py (GPU fan-to-parallel analytic 2D FBP,
+     short-range cosine anti-truncation filtering, and CG / SIRT / SART / ART)
+   - utils/recon_utils.py (isocenter-aligned NIfTI LPS geometry headers & previews)
+   - tests/test_pipeline.py (automated geometry, rebinning, I/O, and GPU tests)
+   - REBINNING_PRINCIPLE.md, README.md, README_ZH.md, and Figures/*.png

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Chenhe Du. Licensed under the Apache License, Version 2.0; see LICENSE.md and NOTICE.
+
 import sys
 from pathlib import Path
 from types import SimpleNamespace

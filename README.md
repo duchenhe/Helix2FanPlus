@@ -2,7 +2,7 @@
 
 > **Fast & Enhanced** helical cone-beam to flat-detector 2D fan-beam rebinning and reconstruction for `DICOM-CT-PD` raw projections
 
-[中文说明](README_ZH.md) · [Rebinning Principle (中文推导)](REBINNING_PRINCIPLE.md)
+[中文说明](README_ZH.md) · [Rebinning Principle (中文推导)](REBINNING_PRINCIPLE.md) · [License: Apache-2.0](LICENSE.md)
 
 `Helix2Fan+` converts helical cone-beam CT raw projections in the [DICOM-CT-PD](https://doi.org/10.1118/1.4935406) format into **flat-detector 2D fan-beam sinograms**, paired with a GPU-accelerated slice-wise 2D reconstruction pipeline (`FBP`, `CG`, `ART`, `SART`, `SIRT`). Built as an engineering-focused continuation of [`faebstn96/helix2fan`](https://github.com/faebstn96/helix2fan), it focuses on:
 
@@ -53,13 +53,13 @@ python recon_from_rebined_fanbeam_sino.py \
 ## ⚡ Key Improvements Over Upstream
 
 ### 1. Runtime & Memory Efficiency
-`DICOM-CT-PD` scans typically consist of over $10^4$ small per-view DICOM files. This fork accelerates both I/O and computation by:
+`DICOM-CT-PD` scans typically consist of over $10^4$ small per-view DICOM files. `Helix2Fan+` accelerates both I/O and computation by:
 - reading only minimal required DICOM tags into preallocated `float32` buffers (reused in-place during curved-to-flat rebinning);
 - replacing per-pixel Python loops and process-pool array serialization with vectorized NumPy kernels, shared-memory threading, and L2-cached 2D conjugate detector frames;
 - using contiguous `tifffile.memmap` loading and GPU-side sinogram transposition, reducing full-volume (> $512^3$) 2D FBP reconstruction to ~1 second on a single modern GPU.
 
 ### 2. Multi-Vendor Geometry & Helical Artifact Mitigation
-To handle clinical `Siemens` and `GE` scans (including negative-$z$ table progression and high helical pitch in `LDCT-and-Projection-data`), this fork introduces:
+To handle clinical `Siemens` and `GE` scans (including negative-$z$ table progression and high helical pitch in `LDCT-and-Projection-data`), `Helix2Fan+` introduces:
 - **Signed $z$-progression & boundary cropping**: preserves negative-$z$ scan direction, fits table pitch robustly, and automatically crops incomplete half-pitch scan margins;
 - **Detector geometry & sub-pixel COR calibration**: exact cylindrical/spherical ray-detector intersection and vendor-aware 0-based `DetectorCentralElement` mapping;
 - **Conjugate-ray cone-beam rebinning & axial `z`-filtering**: combines single-slice cone-beam rebinning (`Noo et al., 1999`) with multi-slice $180^\circ$ complementary-ray interpolation and $\cos^2$ feathering (`Taguchi & Aradate, 1998`; `Schaller et al., 2000`) plus configurable triangular SSP `z`-filtering (`--z_filter_fwhm auto`) to suppress turn-handover sinogram seams, row clamping, and cavity windmill artifacts;
@@ -121,6 +121,9 @@ For a full mathematical and geometric walkthrough, see [REBINNING_PRINCIPLE.md](
 ├── recon_from_rebined_fanbeam_sino.py # Stage 2: GPU 2D FBP / iterative reconstruction & NIfTI/HU export
 ├── requirements.txt                   # Python package dependencies
 ├── REBINNING_PRINCIPLE.md             # Geometric & mathematical derivation
+├── LICENSE.md                         # Apache License 2.0
+├── NOTICE                             # Upstream attribution & summary of modifications
+├── CITATION.cff                       # Citation metadata for GitHub
 ├── tests/
 │   └── test_pipeline.py               # Automated geometry, rebinning, I/O, and GPU scale-invariance tests
 └── utils/
@@ -155,9 +158,18 @@ python tests/test_pipeline.py
 
 This repository builds directly upon the problem formulation and original implementation of [`faebstn96/helix2fan`](https://github.com/faebstn96/helix2fan) (Wagner et al., [*ISBI 2023*](https://doi.org/10.1109/ISBI53787.2023.10230511)), and was developed and validated using the public clinical dataset [`LDCT-and-Projection-data`](https://doi.org/10.1002/mp.14594) (Moen et al., *Medical Physics*, 2021).
 
-Key methodological references for the rebinning and artifact-mitigation algorithms implemented in this repository:
+Key references for the upstream framework and the helical rebinning / artifact-mitigation algorithms implemented in this repository:
 
 ```bibtex
+@inproceedings{wagner2023dual,
+  author    = {Wagner, Fabian and Thies, Mareike and Pfaff, Laura and Aust, Oliver and Pechmann, Sabrina and Maul, Noah and Rohleder, Maximilian and Gu, Mingxuan and Utz, Jonas and Denzinger, Felix and Maier, Andreas},
+  title     = {On the Benefit of Dual-domain Denoising in a Self-Supervised Low-dose {CT} Setting},
+  booktitle = {2023 IEEE 20th International Symposium on Biomedical Imaging (ISBI)},
+  year      = {2023},
+  pages     = {1--5},
+  doi       = {10.1109/ISBI53787.2023.10230511}
+}
+
 @article{noo1999single,
   author  = {Noo, Fr{\'e}d{\'e}ric and Defrise, Michel and Clackdoyle, Rolf},
   title   = {Single-slice rebinning method for helical cone-beam {CT}},
@@ -202,3 +214,11 @@ Key methodological references for the rebinning and artifact-mitigation algorith
   doi     = {10.1118/1.598855}
 }
 ```
+
+---
+
+## 📄 License
+
+This project is distributed under the **Apache License 2.0** — see [LICENSE.md](LICENSE.md) for the full license text and [NOTICE](NOTICE) for upstream attribution (`faebstn96/helix2fan`) and a summary of modifications made in `Helix2Fan+`.
+
+No clinical patient data are included in this repository; users working with `LDCT-and-Projection-data` must comply with the corresponding [TCIA data usage policy](https://doi.org/10.7937/9NPB-2637).
